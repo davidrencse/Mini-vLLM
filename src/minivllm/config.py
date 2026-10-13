@@ -164,3 +164,86 @@ class EngineConfig(_Strict):
     @property
     def row_query_cap(self) -> int:
         return self.max_context if self.policy is BatchPolicy.FULL_PREFILL else self.max_prefill_chunk
+
+    @property
+    def max_blocks_per_request(self) -> int:
+        return blocks_for(self.max_context, self.block_size)
+
+
+class ApiKey(_Strict):
+    name: str = Field(min_length=1)
+    key_env: str = Field(min_length=1)
+    max_concurrent: int = Field(default=64, ge=1)
+
+
+class ServerConfig(_Strict):
+    host: str = "127.0.0.1"
+    port: int = Field(default=8000, ge=1, le=65535)
+    api_keys: tuple[ApiKey, ...] = ()
+    max_body_bytes: int = Field(default=1 << 20, ge=1024)
+    max_connections: int = Field(default=320, ge=1)
+    body_timeout_s: float = Field(default=10.0, gt=0)
+    default_timeout_s: float = Field(default=60.0, gt=0)
+    max_timeout_s: float = Field(default=300.0, gt=0)
+    tokenizer_workers: int = Field(default=2, ge=1)
+    tokenizer_queue: int = Field(default=64, ge=1)
+    tokenizer_timeout_s: float = Field(default=5.0, gt=0)
+    send_timeout_s: float = Field(default=10.0, gt=0)
+    drain_timeout_s: float = Field(default=20.0, ge=0)
+    trace_path: Path | None = None
+
+    @model_validator(mode="after")
+    def _guarded(self) -> Self:
+        if self.default_timeout_s > self.max_timeout_s:
+            raise ValueError("default_timeout_s must not exceed max_timeout_s")
+        if self.host not in {"127.0.0.1", "::1", "localhost"} and not self.api_keys:
+            raise ValueError("binding a non-loopback host requires api_keys")
+        if len({key.name for key in self.api_keys}) != len(self.api_keys):
+            raise ValueError("api key names must be unique")
+        return self
+
+
+class SupervisorConfig(_Strict):
+    startup_timeout_s: float = Field(default=300.0, gt=0)
+    poll_interval_s: float = Field(default=2.0, gt=0)
+    probe_timeout_s: float = Field(default=2.0, gt=0)
+    failure_threshold: int = Field(default=3, ge=1)
+    stop_timeout_s: float = Field(default=30.0, gt=0)
+    max_restarts: int = Field(default=5, ge=0)
+    restart_window_s: float = Field(default=600.0, gt=0)
+    backoff_s: float = Field(default=1.0, ge=0)
+    max_backoff_s: float = Field(default=30.0, ge=0)
+
+
+class ServiceConfig(_Strict):
+    model: ModelSection
+    engine: EngineConfig = EngineConfig()
+    server: ServerConfig = ServerConfig()
+    supervisor: SupervisorConfig = SupervisorConfig()
+
+    @classmethod
+    def load(cls, path: Path, overrides: dict[str, Any] | None = None) -> Self:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"{path} does not contain a configuration mapping")
+        for dotted, value in (overrides or {}).items():
+            node = raw
+            *parents, leaf = dotted.split(".")
+            for parent in parents:
+                node = node.setdefault(parent, {})
+            node[leaf] = value
+        for field in ("path", "manifest"):
+            value = raw.get("model", {}).get(field)
+            if value is not None and not Path(value).is_absolute():
+                raw["model"][field] = str((path.parent / value).resolve())
+        return cls.model_validate(raw)
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ModelLoadError(f"cannot read {path.name}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ModelLoadError(f"{path.name} is not a JSON object")
+    return value
