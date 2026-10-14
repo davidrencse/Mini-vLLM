@@ -86,3 +86,73 @@ class BlockPool:
                     self._idle[block] = None
                 else:
                     self._free.append(block)
+
+    def mark_cached(self, block: int) -> None:
+        if self._refs[block] < 1 or self._cached[block]:
+            raise InvariantViolation(f"block {block} cannot be published")
+        self._cached[block] = True
+
+    def writable(self, block: int) -> bool:
+        return self._refs[block] == 1 and not self._cached[block]
+
+    def referenced(self, block: int) -> bool:
+        return 0 <= block < self.num_blocks and self._refs[block] > 0
+
+    def generation(self, block: int) -> int:
+        return self._generations[block]
+
+    def begin_step(self) -> None:
+        self._require_fenced()
+        self._step_open = True
+
+    def end_step(self) -> None:
+        if not self._step_open:
+            raise InvariantViolation("no step is in flight")
+        self._step_open = False
+
+    def evict_all_idle(self) -> int:
+        self._require_fenced()
+        count = len(self._idle)
+        while self._idle:
+            self._evict_oldest()
+        return count
+
+    def stats(self) -> PoolStats:
+        free, idle = len(self._free), len(self._idle)
+        return PoolStats(
+            total=self.num_blocks,
+            free=free,
+            live=self.num_blocks - free - idle,
+            idle=idle,
+            credits=self._credit_total,
+            evictions=self._evictions,
+        )
+
+    def check(self) -> None:
+        free = set(self._free)
+        if len(free) != len(self._free):
+            raise InvariantViolation("duplicate block in the free list")
+        for block in range(self.num_blocks):
+            refs, cached = self._refs[block], self._cached[block]
+            if refs < 0:
+                raise InvariantViolation(f"block {block} has a negative reference count")
+            if (block in free) != (refs == 0 and not cached):
+                raise InvariantViolation(f"block {block} has an inconsistent free state")
+            if (block in self._idle) != (refs == 0 and cached):
+                raise InvariantViolation(f"block {block} has an inconsistent idle state")
+        if self._credit_total != sum(self._credits.values()) or self._credit_total > self.num_blocks:
+            raise InvariantViolation("credit ledger is inconsistent")
+        if self.stats().live > self._credit_total:
+            raise InvariantViolation("live blocks exceed reserved credits")
+
+    def _evict_oldest(self) -> None:
+        block, _ = self._idle.popitem(last=False)
+        if self._on_evict is not None:
+            self._on_evict(block)
+        self._cached[block] = False
+        self._evictions += 1
+        self._free.append(block)
+
+    def _require_fenced(self) -> None:
+        if self._step_open:
+            raise InvariantViolation("block state changed while a step is in flight")
