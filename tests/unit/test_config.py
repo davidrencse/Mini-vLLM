@@ -56,3 +56,47 @@ def test_pinned_geometry_matches_the_design_budget():
 def test_unsupported_checkpoints_are_rejected(change):
     with pytest.raises(ModelLoadError):
         ModelGeometry.from_hf({**QWEN, **change})
+
+
+def test_missing_geometry_field_is_reported():
+    with pytest.raises(ModelLoadError, match="num_key_value_heads"):
+        ModelGeometry.from_hf({k: v for k, v in QWEN.items() if k != "num_key_value_heads"})
+
+
+def test_budget_must_leave_room_for_prefill():
+    with pytest.raises(ValidationError):
+        EngineConfig(max_active=32, step_token_budget=32)
+    assert EngineConfig(max_active=32, step_token_budget=33).step_query_cap == 33
+
+
+def test_full_prefill_has_a_separate_query_cap():
+    assert EngineConfig(policy=BatchPolicy.FULL_PREFILL).step_query_cap == 2048
+
+
+def test_public_bind_requires_keys():
+    with pytest.raises(ValidationError):
+        ServerConfig(host="0.0.0.0")
+    assert ServerConfig(host="0.0.0.0", api_keys=(ApiKey(name="a", key_env="A"),)).host == "0.0.0.0"
+
+
+def test_manifest_detects_tampering(tmp_path):
+    payload = b"weights"
+    (tmp_path / "model.safetensors").write_bytes(payload)
+    fields = {"repo": "r", "revision": "0" * 40, "license": "x"}
+    good = ModelManifest(**fields, files={"model.safetensors": hashlib.sha256(payload).hexdigest()})
+    good.verify(tmp_path)
+    with pytest.raises(ModelLoadError, match="checksum"):
+        ModelManifest(**fields, files={"model.safetensors": "0" * 64}).verify(tmp_path)
+    with pytest.raises(ModelLoadError, match="missing"):
+        ModelManifest(**fields, files={"other": "0" * 64}).verify(tmp_path)
+
+
+def test_service_config_overrides_and_relative_paths(tmp_path):
+    path = tmp_path / "service.yaml"
+    path.write_text(json.dumps({"model": {"path": "weights", "manifest": "m.json", "name": "n"}}))
+    config = ServiceConfig.load(path, {"engine.max_active": 2, "server.port": 9000})
+    assert config.engine.max_active == 2
+    assert config.server.port == 9000
+    assert config.model.path == (tmp_path / "weights").resolve()
+    with pytest.raises(ValidationError):
+        ServiceConfig.load(path, {"engine.unknown": 1})
