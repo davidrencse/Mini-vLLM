@@ -72,3 +72,29 @@ class PrefixCache:
         if root.children:
             self._roots[key] = root
         return published
+
+    def check(self) -> None:
+        seen = 0
+        for root in self._roots.values():
+            stack = list(root.children.values())
+            while stack:
+                node = stack.pop()
+                seen += 1
+                if node.block is None:
+                    assert node.children
+                else:
+                    assert self._by_block[node.block] is node
+                stack.extend(node.children.values())
+        assert seen == self._node_count <= self._max_nodes
+
+    def _evict(self, block: int) -> None:
+        node: _Node | None = self._by_block.pop(block)
+        assert node is not None
+        node.block = None
+        while node is not None and node.parent is not None and node.block is None and not node.children:
+            parent = node.parent
+            del parent.children[node.tokens]
+            self._node_count -= 1
+            node = parent
+        if node is not None and node.parent is None and not node.children:
+            self._roots = {key: root for key, root in self._roots.items() if root is not node}
