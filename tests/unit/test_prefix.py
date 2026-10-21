@@ -45,3 +45,49 @@ def test_partial_blocks_are_not_shared(cache):
     pool, prefix = cache
     blocks = fill(pool, prefix, list(range(7)))
     assert prefix.acquire("a", [0, 1, 2, 3, 4, 5, 9, 9, 9]) == blocks[:1]
+
+
+def test_eviction_removes_exact_entries_leaf_first(cache):
+    pool, prefix = cache
+    blocks = fill(pool, prefix, list(range(13)))
+    pool.allocate(14)
+    prefix.check()
+    assert prefix.acquire("a", list(range(13))) == blocks[:2]
+    pool.check()
+
+
+def test_full_eviction_clears_metadata(cache):
+    pool, prefix = cache
+    fill(pool, prefix, list(range(13)))
+    pool.evict_all_idle()
+    assert prefix.node_count == 0
+    prefix.check()
+
+
+def test_pinned_hits_survive_pressure(cache):
+    pool, prefix = cache
+    fill(pool, prefix, list(range(9)))
+    pinned = prefix.acquire("a", list(range(9)))
+    pool.allocate(14)
+    assert all(pool.referenced(block) for block in pinned)
+    assert not set(pinned) & set(pool._free)
+    pool.check()
+
+
+def test_metadata_is_bounded():
+    pool = BlockPool(32)
+    pool.reserve(0, 32)
+    prefix = PrefixCache(pool, 4, "model", 3)
+    fill(pool, prefix, list(range(24)))
+    assert prefix.node_count == 3
+
+
+def test_duplicate_publication_keeps_the_first_copy(cache):
+    pool, prefix = cache
+    prompt = list(range(9))
+    first, second = pool.allocate(3), pool.allocate(3)
+    assert prefix.publish("a", prompt, first) == 2
+    assert prefix.publish("a", prompt, second) == 0
+    pool.release(second)
+    assert prefix.acquire("a", prompt) == first[:2]
+    pool.check()
