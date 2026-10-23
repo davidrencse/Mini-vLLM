@@ -78,3 +78,29 @@ def validate_plan(plan: StepPlan, config: EngineConfig, pool: BlockPool, vocab_s
         cursor = row.query_end
     if cursor != plan.total_q:
         raise InvariantViolation("query count does not match the plan")
+
+
+def pack(plan: StepPlan, block_size: int) -> PackedBatch:
+    rows = plan.rows
+    lengths = np.fromiter((row.new_computed for row in rows), np.int32, len(rows))
+    query_indptr = np.zeros(len(rows) + 1, np.int32)
+    page_indptr = np.zeros(len(rows) + 1, np.int32)
+    np.cumsum([row.q for row in rows], out=query_indptr[1:])
+    np.cumsum([len(row.block_ids) for row in rows], out=page_indptr[1:])
+    page_indices = np.fromiter(chain.from_iterable(r.block_ids for r in rows), np.int32, int(page_indptr[-1]))
+    positions = np.empty(plan.total_q, np.int64)
+    pages = np.empty(plan.total_q, np.int64)
+    for index, row in enumerate(rows):
+        span = np.arange(row.old_computed, row.new_computed)
+        positions[row.query_start : row.query_end] = span
+        pages[row.query_start : row.query_end] = page_indices[page_indptr[index] + span // block_size]
+    return PackedBatch(
+        input_ids=np.fromiter(chain.from_iterable(row.input_ids for row in rows), np.int64, plan.total_q),
+        positions=positions,
+        slots=pages * block_size + positions % block_size,
+        sample_index=np.array([row.query_end - 1 for row in rows if row.should_sample], np.int64),
+        query_indptr=query_indptr,
+        page_indptr=page_indptr,
+        page_indices=page_indices,
+        last_page_len=(lengths - 1) % block_size + 1,
+    )
