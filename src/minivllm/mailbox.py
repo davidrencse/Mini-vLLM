@@ -49,3 +49,45 @@ class RequestHandle:
             self._condition.notify_all()
         self._signal()
         return True
+
+    def finish(self, event: TerminalEvent) -> bool:
+        with self._condition:
+            if self._terminal is not None:
+                return False
+            self._terminal = event
+            self._condition.notify_all()
+        self._signal()
+        return True
+
+    def drain(self) -> tuple[list[TokenEvent], TerminalEvent | None]:
+        with self._condition:
+            tokens = list(self._tokens)
+            self._tokens.clear()
+            self._signalled = False
+            terminal = None if self._terminal_taken else self._terminal
+            self._terminal_taken = self._terminal is not None
+            return tokens, terminal
+
+    def wait(self, timeout: float | None = None) -> bool:
+        with self._condition:
+            return self._condition.wait_for(lambda: bool(self._tokens) or self._terminal is not None, timeout)
+
+    def collect(self, timeout: float | None = None) -> tuple[list[TokenEvent], TerminalEvent]:
+        expires = None if timeout is None else time.monotonic() + timeout
+        collected: list[TokenEvent] = []
+        while True:
+            remaining = None if expires is None else expires - time.monotonic()
+            if (remaining is not None and remaining <= 0) or not self.wait(remaining):
+                raise TimeoutError(f"request {self.request_id} did not finish in time")
+            tokens, terminal = self.drain()
+            collected.extend(tokens)
+            if terminal is not None:
+                return collected, terminal
+
+    def _signal(self) -> None:
+        with self._condition:
+            if self._listener is None or self._signalled:
+                return
+            self._signalled = True
+            listener = self._listener
+        listener()
