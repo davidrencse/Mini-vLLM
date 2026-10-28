@@ -83,3 +83,30 @@ class Scheduler:
             selections.append(Selection(sequence, count))
             remaining -= count
         return selections
+
+    def begin_decode(self, sequence: Sequence) -> None:
+        if sequence.state is not SequenceState.PREFILL or sequence.remaining_prompt:
+            raise InvariantViolation("prompt is not fully computed")
+        self._prefill.remove(sequence)
+        sequence.state = SequenceState.DECODE
+
+    def retire(self, sequence: Sequence) -> None:
+        if self._active.pop(sequence.generation, None) is None:
+            raise InvariantViolation("retired a sequence that is not active")
+        if sequence.state is SequenceState.PREFILL:
+            self._prefill.remove(sequence)
+        sequence.state = SequenceState.RETIRING
+        self._pool.release(sequence.block_ids)
+        self._pool.unreserve(sequence.generation)
+        sequence.block_ids = []
+        sequence.state = SequenceState.TERMINAL
+
+    def _plan_full_prefill(self) -> list[Selection]:
+        selections: list[Selection] = []
+        remaining = self._config.step_query_cap
+        for sequence in self._prefill:
+            if sequence.remaining_prompt > remaining:
+                break
+            selections.append(Selection(sequence, sequence.remaining_prompt))
+            remaining -= sequence.remaining_prompt
+        return selections
