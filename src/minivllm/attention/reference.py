@@ -46,3 +46,38 @@ class ReferenceAttention:
             self._attend_group(group, query, store.keys[layer], store.values[layer]) for group in self._groups
         ]
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def _group(self, batch: PackedBatch, first: int, last: int) -> _Group:
+        size, device = self._store.block_size, self._store.device
+        page_counts = np.diff(batch.page_indptr)[first:last]
+        width = int(page_counts.max())
+        pages = np.zeros((last - first, width), np.int64)
+        for index in range(first, last):
+            begin, end = batch.page_indptr[index], batch.page_indptr[index + 1]
+            pages[index - first, : end - begin] = batch.page_indices[begin:end]
+        start, end = int(batch.query_indptr[first]), int(batch.query_indptr[last])
+        rows = last - first
+        queries = (end - start) // rows
+        lengths = (page_counts - 1) * size + batch.last_page_len[first:last]
+        limit = int(lengths.max())
+        positions = torch.from_numpy(batch.positions[start:end].reshape(rows, 1, queries, 1)).to(device)
+        mask = torch.arange(limit, device=device).view(1, 1, 1, limit) <= positions
+        return _Group(start, end, rows, queries, torch.from_numpy(pages).to(device), mask)
+
+    def _attend_group(self, group: _Group, query: Tensor, keys: Tensor, values: Tensor) -> Tensor:
+        geometry = self._store.geometry
+        limit = group.mask.shape[-1]
+        shaped = query[group.start : group.end].view(
+            group.batch, group.queries, geometry.num_heads, geometry.head_dim
+        )
+        history_keys = keys[group.pages].flatten(1, 2)[:, :limit].transpose(1, 2)
+        history_values = values[group.pages].flatten(1, 2)[:, :limit].transpose(1, 2)
+        output = F.scaled_dot_product_attention(
+            shaped.transpose(1, 2),
+            history_keys.repeat_interleave(geometry.kv_group_size, dim=1),
+            history_values.repeat_interleave(geometry.kv_group_size, dim=1),
+            attn_mask=group.mask,
+            dropout_p=0.0,
+            is_causal=False,
+        )
+        return output.transpose(1, 2).reshape(group.end - group.start, geometry.num_heads, geometry.head_dim)
