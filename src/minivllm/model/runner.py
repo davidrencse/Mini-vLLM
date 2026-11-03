@@ -63,3 +63,23 @@ class ModelRunner:
             wait_s=finished - launched,
             device_s=device_s,
         )
+
+    @torch.inference_mode()
+    def all_logits(self, plan: StepPlan) -> Tensor:
+        batch = pack(plan, self.store.block_size)
+        input_ids, positions, slots, _ = self._transfer(batch)
+        self.backend.prepare(batch, slots)
+        return self.model.logits(self.model.hidden_states(input_ids, positions, self.backend.attend))
+
+    def _transfer(self, batch: PackedBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        parts = (batch.input_ids, batch.positions, batch.slots, batch.sample_index)
+        merged = torch.from_numpy(np.concatenate(parts)).to(self.store.device, non_blocking=self._cuda)
+        input_ids, positions, slots, sample_index = torch.split(merged, [len(part) for part in parts])
+        return input_ids, positions, slots, sample_index
+
+    def _mark(self) -> torch.cuda.Event | None:
+        if not self._cuda:
+            return None
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        return event
