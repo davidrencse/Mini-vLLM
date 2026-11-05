@@ -158,3 +158,142 @@ class Engine:
             self._thread.join(stop_timeout)
             return not self._thread.is_alive()
         return True
+
+    def step(self) -> bool:
+        with self._condition:
+            if self._state in (EngineState.FAILED, EngineState.STOPPED):
+                raise EngineUnavailable(f"engine is {self._state}")
+        try:
+            return self._step()
+        except BaseException as exc:
+            self._fail(exc)
+            raise EngineFailure(str(exc)) from exc
+
+    def _validate(self, spec: RequestSpec) -> None:
+        config, sampling = self.config, spec.sampling
+        prompt = len(spec.prompt_ids)
+        if prompt < 1:
+            raise InvalidRequest("prompt must contain at least one token", "empty_prompt")
+        if not 1 <= spec.max_new_tokens <= config.max_output:
+            raise InvalidRequest(f"max_new_tokens must be between 1 and {config.max_output}")
+        if prompt + spec.max_new_tokens > config.max_context:
+            raise InvalidRequest(
+                f"prompt plus max_new_tokens exceeds the context limit of {config.max_context}",
+                "context_length_exceeded",
+            )
+        if min(spec.prompt_ids) < 0 or max(spec.prompt_ids) >= self._vocab_size:
+            raise InvalidRequest("prompt contains a token id outside the vocabulary", "invalid_token_id")
+        if blocks_for(prompt + spec.max_new_tokens, config.block_size) > self.pool.num_blocks:
+            raise InvalidRequest("request can never fit in the KV pool", "exceeds_kv_capacity")
+        if not (math.isfinite(sampling.temperature) and 0 <= sampling.temperature <= 100):
+            raise InvalidRequest("temperature must be between 0 and 100")
+        if not 0 < sampling.top_p <= 1:
+            raise InvalidRequest("top_p must be greater than 0 and at most 1")
+        if not 0 <= sampling.seed < 1 << 64:
+            raise InvalidRequest("seed must be an unsigned 64-bit integer")
+        if not math.isfinite(spec.deadline):
+            raise InvalidRequest("deadline must be finite")
+
+    def _enqueue(self, spec: RequestSpec) -> RequestHandle:
+        with self._condition:
+            if self._state is not EngineState.READY:
+                raise EngineUnavailable(f"engine is {self._state}")
+            if spec.request_id in self._live or spec.request_id in self._tombstones:
+                raise InvalidRequest("request id was already used", "duplicate_request_id")
+            if self._queued >= self.config.max_waiting:
+                raise Overloaded("waiting queue is full")
+            if self._queued_tokens + len(spec.prompt_ids) > self.config.max_waiting_tokens:
+                raise Overloaded("waiting token budget is exhausted")
+            handle = RequestHandle(spec, self.config.max_output_events)
+            self._live[spec.request_id] = handle
+            self._ingress.append(handle)
+            self._queued += 1
+            self._queued_tokens += len(spec.prompt_ids)
+            self._condition.notify_all()
+            return handle
+
+    def _run(self) -> None:
+        try:
+            while True:
+                with self._condition:
+                    if self._state is EngineState.DRAINING and not self._live:
+                        self._state = EngineState.STOPPED
+                        return
+                if not self._step():
+                    self._idle()
+        except BaseException as exc:
+            self._fail(exc)
+
+    def _idle(self) -> None:
+        deadline = min((s.spec.deadline for s in self._sequences.values()), default=None)
+        timeout = 1.0 if deadline is None else min(1.0, max(0.0, deadline - self._clock()))
+        with self._condition:
+            self._condition.wait_for(
+                lambda: bool(self._ingress or self._stopping) or self._state is EngineState.DRAINING, timeout
+            )
+
+    def _step(self) -> bool:
+        started = time.perf_counter()
+        self._heartbeat = time.monotonic()
+        self._receive()
+        now = self._clock()
+        self._reap(now)
+        for sequence in self.scheduler.admit(now):
+            self._leave_queue(sequence.spec)
+            self.metrics.admitted(now - sequence.spec.received_at, sequence.prompt_len, sequence.cached_tokens)
+        selections = self.scheduler.plan()
+        if not selections:
+            self._observe_occupancy()
+            return False
+        plan = self._prepare(selections)
+        scheduled = time.perf_counter()
+        result = self._execute(plan)
+        executed = time.perf_counter()
+        sampled = self._commit(plan, result)
+        self._record(plan, result, started, scheduled, executed, sampled)
+        return True
+
+    def _receive(self) -> None:
+        with self._condition:
+            count = min(len(self._ingress), self.config.commands_per_step)
+            arrivals = [self._ingress.popleft() for _ in range(count)]
+        for handle in arrivals:
+            self._generation += 1
+            sequence = Sequence(handle.spec, handle, self._generation, self.config.block_size)
+            self._sequences[handle.request_id] = sequence
+            self.scheduler.enqueue(sequence)
+
+    def _reap(self, now: float) -> None:
+        with self._condition:
+            stopping = [request_id for request_id in self._stopping if request_id in self._sequences]
+            self._stopping.difference_update(stopping)
+        for request_id in stopping:
+            sequence = self._sequences[request_id]
+            self._finish(sequence, sequence.handle.stop_reason or FinishReason.CANCELLED)
+        expired = [s for s in self._sequences.values() if s.spec.deadline <= now]
+        for sequence in expired:
+            self._finish(sequence, FinishReason.DEADLINE)
+
+    def _prepare(self, selections: list[Selection]) -> StepPlan:
+        size = self.config.block_size
+        needs = [
+            blocks_for(sequence.computed + count, size) - len(sequence.block_ids) for sequence, count in selections
+        ]
+        fresh = iter(self.pool.allocate(sum(needs)))
+        for (sequence, _), need in zip(selections, needs, strict=True):
+            sequence.block_ids.extend(next(fresh) for _ in range(need))
+            if len(sequence.block_ids) > sequence.credit:
+                raise InvariantViolation("sequence exceeded its reserved credits")
+        self._step_id += 1
+        plan = build_plan(self._step_id, self.epoch, selections)
+        validate_plan(plan, self.config, self.pool, self._vocab_size)
+        return plan
+
+    def _execute(self, plan: StepPlan) -> StepResult:
+        self.pool.begin_step()
+        result = self._runner.execute(plan)
+        expected = sum(row.should_sample for row in plan.rows)
+        if (result.step_id, result.epoch) != (plan.step_id, self.epoch) or len(result.tokens) != expected:
+            raise InvariantViolation("step result does not match its plan")
+        self.pool.end_step()
+        return result
