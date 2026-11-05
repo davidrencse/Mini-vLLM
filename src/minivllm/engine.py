@@ -297,3 +297,142 @@ class Engine:
             raise InvariantViolation("step result does not match its plan")
         self.pool.end_step()
         return result
+
+    def _commit(self, plan: StepPlan, result: StepResult) -> int:
+        now = self._clock()
+        tokens = iter(result.tokens)
+        published = 0
+        for row in plan.rows:
+            sequence = self._sequences[row.request_id]
+            token = next(tokens) if row.should_sample else None
+            sequence.commit(row.new_computed)
+            stop = sequence.handle.stop_reason
+            if stop is None and sequence.spec.deadline <= now:
+                stop = FinishReason.DEADLINE
+            if stop is not None:
+                self._finish(sequence, stop)
+            elif token is not None:
+                published += self._publish(sequence, token, now)
+        return published
+
+    def _publish(self, sequence: Sequence, token: int, now: float) -> int:
+        if token == NONFINITE_TOKEN:
+            self._finish(sequence, FinishReason.ERROR, "nonfinite_logits")
+            return 0
+        if not 0 <= token < self._vocab_size:
+            raise InvariantViolation("sampled token is outside the vocabulary")
+        spec, index = sequence.spec, len(sequence.output_ids)
+        if sequence.state is SequenceState.PREFILL:
+            self.scheduler.begin_decode(sequence)
+            if self.prefix_cache is not None:
+                self.prefix_cache.publish(spec.scope, spec.prompt_ids, sequence.block_ids)
+        reason = sequence.append_output(token, self._eos_ids)
+        if not sequence.handle.push(TokenEvent(spec.request_id, index, token, now)):
+            self._finish(sequence, FinishReason.CANCELLED, "slow_consumer", dropped=1)
+            return 1
+        if sequence.last_token_at is None:
+            self.metrics.first_token(now - spec.received_at)
+        else:
+            self.metrics.next_token(now - sequence.last_token_at)
+        sequence.last_token_at = now
+        if reason is not None:
+            self._finish(sequence, reason)
+        return 1
+
+    def _finish(
+        self, sequence: Sequence, reason: FinishReason, error_code: str | None = None, dropped: int = 0
+    ) -> None:
+        if sequence.state is SequenceState.WAITING:
+            self.scheduler.discard_waiting(sequence)
+            self._leave_queue(sequence.spec)
+        else:
+            self.scheduler.retire(sequence)
+        del self._sequences[sequence.spec.request_id]
+        self._terminate(sequence.handle, reason, error_code, sequence, dropped)
+
+    def _terminate(
+        self,
+        handle: RequestHandle,
+        reason: FinishReason,
+        error_code: str | None,
+        sequence: Sequence | None = None,
+        dropped: int = 0,
+    ) -> None:
+        spec, now = handle.spec, self._clock()
+        handle.finish(
+            TerminalEvent(
+                request_id=spec.request_id,
+                reason=reason,
+                prompt_tokens=len(spec.prompt_ids),
+                sampled_tokens=len(sequence.output_ids) if sequence else 0,
+                cached_prompt_tokens=sequence.cached_tokens if sequence else 0,
+                dropped_events=dropped,
+                engine_time=now,
+                error_code=error_code,
+            )
+        )
+        self.metrics.finished(reason, now - spec.received_at)
+        with self._condition:
+            self._live.pop(spec.request_id, None)
+            self._stopping.discard(spec.request_id)
+            self._tombstones[spec.request_id] = None
+            while len(self._tombstones) > self.config.max_tombstones:
+                self._tombstones.popitem(last=False)
+            self._condition.notify_all()
+
+    def _leave_queue(self, spec: RequestSpec) -> None:
+        with self._condition:
+            self._queued -= 1
+            self._queued_tokens -= len(spec.prompt_ids)
+
+    def _fail(self, cause: BaseException) -> None:
+        logger.error("engine epoch %s failed at step %d", self.epoch, self._step_id, exc_info=cause)
+        with self._condition:
+            self._state = EngineState.FAILED
+            outstanding = list(self._live.values())
+            self._ingress.clear()
+        for handle in outstanding:
+            self._terminate(handle, FinishReason.ERROR, EngineFailure.code, self._sequences.get(handle.request_id))
+
+    def _observe_occupancy(self) -> None:
+        self.metrics.occupancy(self.scheduler.waiting_count, self.scheduler.active_count, self.pool.stats())
+
+    def _record(
+        self,
+        plan: StepPlan,
+        result: StepResult,
+        started: float,
+        scheduled: float,
+        executed: float,
+        sampled: int,
+    ) -> None:
+        stats = self.pool.stats()
+        committed = held = 0
+        for sequence in self.scheduler.active():
+            committed += sequence.computed
+            held += len(sequence.block_ids) * self.config.block_size
+        decode_rows = sum(row.output_index > 0 for row in plan.rows)
+        record = StepRecord(
+            step_id=plan.step_id,
+            started_at=started,
+            decode_rows=decode_rows,
+            prefill_rows=len(plan.rows) - decode_rows,
+            prompt_tokens=plan.total_q - decode_rows,
+            sampled_tokens=sampled,
+            waiting=self.scheduler.waiting_count,
+            active=self.scheduler.active_count,
+            live_blocks=stats.live,
+            idle_blocks=stats.idle,
+            credits=stats.credits,
+            committed_tokens=committed,
+            tail_slots=held - committed,
+            schedule_s=scheduled - started,
+            build_s=result.build_s,
+            launch_s=result.launch_s,
+            wait_s=result.wait_s,
+            device_s=result.device_s,
+            commit_s=time.perf_counter() - executed,
+        )
+        self.trace.append(record)
+        self.metrics.step(record)
+        self._observe_occupancy()
