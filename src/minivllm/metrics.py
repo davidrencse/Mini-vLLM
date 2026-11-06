@@ -50,3 +50,48 @@ class Metrics:
         self._device_time = histogram("minivllm_step_device_seconds", "Device time per iteration", _STEP)
         self._decode_rows = histogram("minivllm_step_decode_rows", "Decode rows per iteration", _ROWS)
         self._prefill_rows = histogram("minivllm_step_prefill_rows", "Prefill rows per iteration", _ROWS)
+
+    def accepted(self) -> None:
+        self._accepted.inc()
+
+    def rejected(self, code: str) -> None:
+        self._rejected.labels(**self._labels, code=code).inc()
+
+    def admitted(self, queue_s: float, prompt_tokens: int, reused_tokens: int) -> None:
+        self._queue_time.observe(queue_s)
+        self._admitted_prompt.inc(prompt_tokens)
+        self._reused.inc(reused_tokens)
+
+    def first_token(self, ttft_s: float) -> None:
+        self._ttft.observe(ttft_s)
+
+    def next_token(self, latency_s: float) -> None:
+        self._itl.observe(latency_s)
+
+    def finished(self, reason: FinishReason, e2e_s: float) -> None:
+        self._finished.labels(**self._labels, outcome=reason.value).inc()
+        if reason.successful:
+            self._e2e.observe(e2e_s)
+
+    def step(self, record: StepRecord) -> None:
+        self._steps.inc()
+        self._prompt.inc(record.prompt_tokens)
+        self._sampled.inc(record.sampled_tokens)
+        self._tail.set(record.tail_slots)
+        self._step_time.observe(
+            record.schedule_s + record.build_s + record.launch_s + record.wait_s + record.commit_s
+        )
+        self._device_time.observe(record.device_s)
+        self._decode_rows.observe(record.decode_rows)
+        self._prefill_rows.observe(record.prefill_rows)
+
+    def occupancy(self, waiting: int, active: int, pool: PoolStats) -> None:
+        self._waiting.set(waiting)
+        self._active.set(active)
+        self._evictions.set(pool.evictions)
+        values = {"total": pool.total, "free": pool.free, "live": pool.live, "idle": pool.idle}
+        for state, value in {**values, "reserved": pool.credits}.items():
+            self._blocks.labels(**self._labels, state=state).set(value)
+
+    def render(self) -> bytes:
+        return generate_latest(self.registry)
