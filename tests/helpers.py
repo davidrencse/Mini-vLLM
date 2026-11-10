@@ -81,3 +81,75 @@ def small_config(**overrides: Any) -> EngineConfig:
         "max_waiting": 64,
     }
     return EngineConfig(**{**values, **overrides})
+
+
+def request(
+    prompt: Sequence[int],
+    max_new_tokens: int = 4,
+    *,
+    now: float = 1000.0,
+    timeout: float = 1e6,
+    sampling: SamplingParams | None = None,
+    scope: str = "default",
+    request_id: str | None = None,
+) -> RequestSpec:
+    return RequestSpec(
+        request_id=request_id or f"request-{next(_ids)}",
+        prompt_ids=tuple(prompt),
+        max_new_tokens=max_new_tokens,
+        received_at=now,
+        deadline=now + timeout,
+        sampling=sampling or SamplingParams(),
+        scope=scope,
+    )
+
+
+def fake_engine(
+    runner: Any = None, *, num_blocks: int = 64, eos: Sequence[int] = (1,), clock: Any = None, **overrides: Any
+) -> Engine:
+    return Engine(
+        small_config(**overrides),
+        runner or FakeRunner(),
+        num_blocks=num_blocks,
+        vocab_size=97,
+        eos_ids=frozenset(eos),
+        model_revision="test",
+        clock=clock or VirtualClock(),
+    )
+
+
+def tiny_model(seed: int = 0, dtype: torch.dtype = torch.float32, geometry: ModelGeometry = TINY) -> Qwen2Model:
+    return Qwen2Model(geometry, random_state(geometry, seed), geometry.max_positions, dtype, torch.device("cpu"))
+
+
+def tiny_runner(num_blocks: int = 64, block_size: int = 4, seed: int = 0) -> ModelRunner:
+    model = tiny_model(seed)
+    store = KVStore(model.geometry, num_blocks, block_size, model.dtype, model.device)
+    return ModelRunner(model, store, ReferenceAttention(store))
+
+
+def tiny_engine(*, num_blocks: int = 64, eos: Sequence[int] = (), clock: Any = None, **overrides: Any) -> Engine:
+    config = small_config(**overrides)
+    return Engine(
+        config,
+        tiny_runner(num_blocks, config.block_size),
+        num_blocks=num_blocks,
+        vocab_size=TINY.vocab_size,
+        eos_ids=frozenset(eos),
+        model_revision="test",
+        clock=clock or VirtualClock(),
+    )
+
+
+def run_all(engine: Engine, limit: int = 10000) -> None:
+    for _ in range(limit):
+        if not engine.step():
+            return
+        engine.pool.check()
+    raise AssertionError("engine did not become idle")
+
+
+def output(handle: Any) -> tuple[list[int], Any]:
+    events, terminal = handle.drain()
+    assert [event.index for event in events] == list(range(len(events)))
+    return [event.token_id for event in events], terminal
