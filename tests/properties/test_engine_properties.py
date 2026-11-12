@@ -72,3 +72,65 @@ def test_random_traffic_preserves_every_invariant(
         for plan in runner.plans[launched:]:
             assert plan.total_q <= engine.config.step_query_cap
         return worked
+
+    for name, first, second, group in script:
+        if name == "submit":
+            prompt = [group + 2] * first
+            total = -(-(first + second) // block_size)
+            if total <= num_blocks and first + second <= 64:
+                spec = request(prompt, second, now=clock(), timeout=50, scope=str(group % 2))
+                handles.append(engine.submit(spec))
+        elif name == "cancel" and handles:
+            engine.cancel(handles[first % len(handles)].request_id)
+        elif name == "expire":
+            clock.advance(first)
+        elif name == "step":
+            for _ in range(first):
+                advance()
+    for _ in range(5000):
+        if not advance():
+            break
+    else:
+        raise AssertionError("no progress")
+
+    stats = engine.pool.stats()
+    assert (stats.live, stats.credits) == (0, 0)
+    for handle in handles:
+        events, terminal = handle.drain()
+        assert [event.index for event in events] == list(range(len(events)))
+        assert terminal.sampled_tokens == len(events) <= handle.spec.max_new_tokens
+        if terminal.reason is FinishReason.EOS:
+            assert events[-1].token_id == 1
+        assert all(event.token_id != 1 for event in events[:-1])
+        assert handle.drain() == ([], None)
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    decodes=st.integers(0, 4),
+    prefills=st.integers(1, 4),
+    slack=st.integers(1, 6),
+    chunk=st.integers(1, 8),
+)
+def test_every_active_prompt_progresses_within_one_rotation(decodes, prefills, slack, chunk):
+    total = decodes + prefills
+    runner = FakeRunner()
+    engine = fake_engine(
+        runner,
+        num_blocks=200,
+        max_active=total,
+        step_token_budget=total + slack,
+        max_prefill_chunk=chunk,
+        block_size=16,
+        max_context=128,
+    )
+    for _ in range(decodes):
+        engine.submit(request([2], 30))
+    for _ in range(decodes and 2):
+        engine.step()
+    started = len(runner.plans)
+    names = {engine.submit(request([3] * 60, 1)).request_id for _ in range(prefills)}
+    for _ in range(prefills):
+        engine.step()
+    visited = {row.request_id for plan in runner.plans[started:] for row in plan.rows}
+    assert names <= visited
