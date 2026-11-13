@@ -51,3 +51,46 @@ def scenario(rows, seed=0, sentinel=1e6):
         ]
     )
     return store, batch, query, new_keys, new_values, expected
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [(0, 1)],
+        [(0, 4)],
+        [(3, 1), (4, 1), (15, 1)],
+        [(5, 6)],
+        [(3, 5), (0, 9), (8, 8)],
+        [(7, 1), (12, 1), (2, 7), (0, 3)],
+    ],
+)
+def test_reference_matches_the_dense_oracle_with_poisoned_pages(rows):
+    store, batch, query, keys, values, expected = scenario(rows)
+    backend = ReferenceAttention(store)
+    backend.prepare(batch, torch.from_numpy(batch.slots))
+    actual = backend.attend(0, query, keys, values)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_future_tokens_cannot_change_earlier_queries():
+    store, batch, query, keys, values, _ = scenario([(2, 6)])
+    backend = ReferenceAttention(store)
+    backend.prepare(batch, torch.from_numpy(batch.slots))
+    before = backend.attend(0, query, keys, values)
+    keys[3:] += 100
+    values[3:] -= 100
+    after = backend.attend(0, query, keys, values)
+    torch.testing.assert_close(before[:3], after[:3])
+    assert not torch.allclose(before[3:], after[3:])
+
+
+def test_packed_metadata_for_noncontiguous_pages():
+    plan = plan_for([(9, 1), (0, 8)], [[7, 2, 11], [5, 3]])
+    batch = pack(plan, BLOCK)
+    assert batch.slots.tolist() == [45, 20, 21, 22, 23, 12, 13, 14, 15]
+    assert batch.positions.tolist() == [9, 0, 1, 2, 3, 4, 5, 6, 7]
+    assert batch.page_indptr.tolist() == [0, 3, 5]
+    assert batch.page_indices.tolist() == [7, 2, 11, 5, 3]
+    assert batch.last_page_len.tolist() == [2, 4]
+    assert batch.query_indptr.tolist() == [0, 1, 9]
+    assert batch.sample_index.tolist() == [0, 8]
