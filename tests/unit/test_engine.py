@@ -118,3 +118,121 @@ def test_strict_fifo_head_blocks_smaller_requests():
     run_all(engine)
     assert output(big)[1].reason.successful
     assert output(small)[1].reason.successful
+
+
+def test_admission_prevents_growth_deadlock():
+    engine = fake_engine(num_blocks=10, max_active=4)
+    handles = [engine.submit(request([2] * 4, 32)) for _ in range(4)]
+    engine.step()
+    assert engine.scheduler.active_count == 1
+    run_all(engine)
+    assert all(output(handle)[1].reason.successful for handle in handles)
+
+
+@pytest.mark.parametrize(
+    ("spec", "code"),
+    [
+        (request([], 1), "empty_prompt"),
+        (request([1], 0), "invalid_request"),
+        (request([1], 33), "invalid_request"),
+        (request([1] * 40, 30), "context_length_exceeded"),
+        (request([97], 1), "invalid_token_id"),
+        (request([-1], 1), "invalid_token_id"),
+        (request([1] * 30, 20), "exceeds_kv_capacity"),
+        (request([1], 1, sampling=SamplingParams(temperature=float("nan"))), "invalid_request"),
+        (request([1], 1, sampling=SamplingParams(temperature=1, top_p=0)), "invalid_request"),
+        (request([1], 1, timeout=float("inf")), "invalid_request"),
+    ],
+)
+def test_invalid_requests_are_rejected_up_front(spec, code):
+    engine = fake_engine(num_blocks=8)
+    with pytest.raises(InvalidRequest) as failure:
+        engine.submit(spec)
+    assert failure.value.code == code
+    assert not engine.step()
+
+
+def test_queue_bounds_and_id_reuse():
+    engine = fake_engine(max_waiting=2, max_waiting_tokens=10)
+    first = request([2] * 6, 1)
+    engine.submit(first)
+    with pytest.raises(Overloaded, match="token"):
+        engine.submit(request([2] * 6, 1))
+    engine.submit(request([2], 1))
+    with pytest.raises(Overloaded, match="queue"):
+        engine.submit(request([2], 1))
+    with pytest.raises(InvalidRequest):
+        engine.submit(first)
+    run_all(engine)
+    with pytest.raises(InvalidRequest):
+        engine.submit(first)
+    engine.submit(request([2] * 6, 1))
+
+
+def test_cancel_waiting_and_active_release_everything():
+    engine = fake_engine(max_active=1, step_token_budget=16)
+    active = engine.submit(request([2] * 6, 20))
+    waiting = engine.submit(request([2], 1))
+    engine.step()
+    assert engine.cancel(waiting.request_id)
+    engine.step()
+    assert output(waiting)[1].reason is FinishReason.CANCELLED
+    engine.cancel(active.request_id)
+    assert not engine.step()
+    assert output(active)[1].reason is FinishReason.CANCELLED
+    stats = engine.pool.stats()
+    assert (stats.live, stats.credits, stats.free) == (0, 0, stats.total)
+    assert not engine.cancel(active.request_id)
+    assert not engine.cancel("unknown")
+
+
+def test_cancel_during_a_step_discards_the_sample():
+    runner = FakeRunner()
+    engine = fake_engine(runner)
+    handle = engine.submit(request([2], 10))
+    engine.step()
+    engine.step()
+
+    def cancel(_plan):
+        engine.cancel(handle.request_id)
+        assert engine.pool.stats().live == 1
+
+    runner.before = cancel
+    engine.step()
+    tokens, terminal = output(handle)
+    assert len(tokens) == terminal.sampled_tokens == 2
+    assert terminal.reason is FinishReason.CANCELLED
+    assert engine.pool.stats().live == 0
+
+
+def test_deadlines_apply_to_waiting_active_and_in_flight():
+    clock, runner = VirtualClock(), FakeRunner()
+    engine = fake_engine(runner, clock=clock, max_active=1)
+    active = engine.submit(request([2], 10, timeout=5))
+    waiting = engine.submit(request([2], 10, timeout=2))
+    engine.step()
+    clock.advance(3)
+    engine.step()
+    assert output(waiting)[1].reason is FinishReason.DEADLINE
+    runner.before = lambda _plan: clock.advance(3)
+    engine.step()
+    tokens, terminal = output(active)
+    assert len(tokens) == 2
+    assert terminal.reason is FinishReason.DEADLINE
+
+
+def test_slow_consumer_is_cancelled_without_blocking_others():
+    engine = fake_engine(max_output_events=3)
+    slow = engine.submit(request([2], 10))
+    fast = engine.submit(request([2], 10))
+    received = []
+    terminal = None
+    while terminal is None:
+        engine.step()
+        events, terminal = fast.drain()
+        received += events
+    assert len(received) == 10
+    tokens, terminal = output(slow)
+    assert len(tokens) == 3
+    assert (terminal.reason, terminal.error_code) == (FinishReason.CANCELLED, "slow_consumer")
+    assert terminal.dropped_events == 1
