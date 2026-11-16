@@ -236,3 +236,104 @@ def test_slow_consumer_is_cancelled_without_blocking_others():
     assert len(tokens) == 3
     assert (terminal.reason, terminal.error_code) == (FinishReason.CANCELLED, "slow_consumer")
     assert terminal.dropped_events == 1
+
+
+def test_nonfinite_logits_fail_only_that_request():
+    engine = fake_engine(FakeRunner(lambda _plan, row: -1 if row.input_ids[0] == 7 else 9))
+    bad, good = engine.submit(request([7], 3)), engine.submit(request([2], 3))
+    run_all(engine)
+    assert output(bad)[1].error_code == "nonfinite_logits"
+    assert output(good)[1].reason is FinishReason.LENGTH
+
+
+def test_device_failure_poisons_the_epoch():
+    runner = FakeRunner()
+    engine = fake_engine(runner)
+    running = engine.submit(request([2], 10))
+    engine.step()
+    queued = engine.submit(request([2], 10))
+
+    def explode(_plan):
+        raise RuntimeError("CUDA out of memory")
+
+    runner.before = explode
+    with pytest.raises(EngineFailure):
+        engine.step()
+    for handle in (running, queued):
+        terminal = output(handle)[1]
+        assert (terminal.reason, terminal.error_code) == (FinishReason.ERROR, "engine_failed")
+    assert not engine.health().ready
+    assert engine.pool.stats().live > 0
+    with pytest.raises(EngineUnavailable):
+        engine.submit(request([2], 1))
+    with pytest.raises(EngineUnavailable):
+        engine.step()
+
+
+def test_mismatched_result_is_never_applied():
+    class Stale(FakeRunner):
+        def execute(self, plan):
+            result = super().execute(plan)
+            return type(result)(step_id=result.step_id - 1, epoch=result.epoch, tokens=result.tokens)
+
+    engine = fake_engine(Stale())
+    handle = engine.submit(request([2], 3))
+    with pytest.raises(EngineFailure):
+        engine.step()
+    assert output(handle)[0] == []
+
+
+def test_plan_validation_rejects_shared_or_missing_pages():
+    engine = fake_engine()
+    engine.submit(request([2] * 6, 2))
+    engine._receive()
+    engine.scheduler.admit(0.0)
+    selections = engine.scheduler.plan()
+    sequence = selections[0].sequence
+    with pytest.raises(InvariantViolation, match="page table"):
+        validate_plan(build_plan(1, "e", selections), engine.config, engine.pool, 97)
+    sequence.block_ids = [0, 1]
+    with pytest.raises(InvariantViolation, match="unowned"):
+        validate_plan(build_plan(1, "e", selections), engine.config, engine.pool, 97)
+    sequence.block_ids = engine.pool.allocate(2)
+    validate_plan(build_plan(1, "e", selections), engine.config, engine.pool, 97)
+    engine.pool.mark_cached(sequence.block_ids[1])
+    with pytest.raises(InvariantViolation, match="writable"):
+        validate_plan(build_plan(1, "e", selections), engine.config, engine.pool, 97)
+
+
+def test_prefix_reuse_preserves_output_and_skips_work():
+    shared = [int(value) for value in range(3, 23)]
+    prompts = [[*shared, 30], [*shared, 31, 32], shared]
+    plain = tiny_engine()
+    expected = [plain.submit(request(prompt, 8)) for prompt in prompts]
+    run_all(plain)
+    cached = tiny_engine(prefix_cache=True)
+    for prompt, reference in zip(prompts, expected, strict=True):
+        handle = cached.submit(request(prompt, 8))
+        run_all(cached)
+        cached.prefix_cache.check()
+        tokens, terminal = output(handle)
+        assert tokens == output(reference)[0]
+        assert terminal.cached_prompt_tokens == (0 if prompt is prompts[0] else (len(prompt) - 1) // 4 * 4)
+
+
+def test_prefix_reuse_is_scoped():
+    engine = tiny_engine(prefix_cache=True)
+    results = []
+    for scope in ("a", "b", "a"):
+        handle = engine.submit(request(range(3, 23), 2, scope=scope))
+        run_all(engine)
+        results.append(output(handle)[1].cached_prompt_tokens)
+    assert results == [0, 0, 16]
+
+
+def test_occupancy_trace_separates_credits_from_pages():
+    engine = fake_engine(trace_steps=8)
+    engine.submit(request([2] * 5, 27))
+    engine.step()
+    record = engine.trace[-1]
+    assert (record.credits, record.live_blocks, record.committed_tokens, record.tail_slots) == (8, 2, 5, 3)
+    run_all(engine)
+    assert len(engine.trace) == 8
+    assert b"minivllm_steps_total" in engine.metrics.render()
