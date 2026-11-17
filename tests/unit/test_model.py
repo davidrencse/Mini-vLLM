@@ -53,3 +53,38 @@ def test_concurrent_greedy_generation_matches_the_reference(reference):
         assert tokens == hf_greedy(reference, prompt, 12)
         assert terminal.reason == "completed_length"
     assert engine.pool.stats().live == 0
+
+
+def test_eos_matches_the_reference(reference):
+    prompt = prompt_of(9)
+    free = hf_greedy(reference, prompt, 12)
+    eos = free[5]
+    engine = tiny_engine(eos=(eos,))
+    handle = engine.submit(request(prompt, 12))
+    run_all(engine)
+    tokens, terminal = output(handle)
+    assert tokens == hf_greedy(reference, prompt, 12, eos=(eos,))
+    assert tokens[-1] == eos
+    assert terminal.reason == "completed_eos"
+
+
+def test_strict_state_mapping():
+    device, dtype = torch.device("cpu"), torch.float32
+    state = random_state(TINY, 0)
+    missing = {name: tensor for name, tensor in state.items() if name != "model.norm.weight"}
+    with pytest.raises(ModelLoadError, match="missing"):
+        Qwen2Model(TINY, missing, 64, dtype, device)
+    with pytest.raises(ModelLoadError, match="unexpected"):
+        Qwen2Model(TINY, {**state, "lm_head.weight": state["model.embed_tokens.weight"]}, 64, dtype, device)
+    with pytest.raises(ModelLoadError, match="shapes"):
+        Qwen2Model(TINY, {**state, "model.norm.weight": torch.ones(3)}, 64, dtype, device)
+    with pytest.raises(ModelLoadError, match="max_context"):
+        Qwen2Model(TINY, state, TINY.max_positions + 1, dtype, device)
+
+
+def test_untied_head_is_used():
+    geometry = TINY.model_copy(update={"tie_word_embeddings": False})
+    state = random_state(geometry, 3)
+    model = Qwen2Model(geometry, state, 64, torch.float32, torch.device("cpu"))
+    torch.testing.assert_close(model.lm_head, state["lm_head.weight"])
+    assert model.lm_head is not model.embedding
