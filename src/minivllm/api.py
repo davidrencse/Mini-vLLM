@@ -118,3 +118,102 @@ class TokenizerPool:
         except TimeoutError:
             future.cancel()
             raise HTTPFailure(503, "tokenizer_timeout", "tokenization timed out") from None
+
+    def _release(self, future: asyncio.Future[Any]) -> None:
+        self._pending -= 1
+        if not future.cancelled():
+            future.exception()
+
+
+class Subscription:
+    def __init__(self, handle: RequestHandle) -> None:
+        self._handle = handle
+        self._loop = asyncio.get_running_loop()
+        self._ready = asyncio.Event()
+        handle.set_listener(self._wake)
+
+    async def next(self) -> tuple[list[TokenEvent], TerminalEvent | None]:
+        await self._ready.wait()
+        self._ready.clear()
+        return self._handle.drain()
+
+    def close(self) -> None:
+        self._handle.set_listener(None)
+
+    def _wake(self) -> None:
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._ready.set)
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    name: str
+    max_concurrent: int
+
+
+class Transport:
+    def __init__(self, engine: Engine, tokenizer: TokenizerPool, config: ServerConfig) -> None:
+        self.engine = engine
+        self.tokenizer = tokenizer
+        self.config = config
+        self._open = 0
+        self._by_principal: Counter[str] = Counter()
+
+    def acquire(self, principal: Principal) -> None:
+        if self._by_principal[principal.name] >= principal.max_concurrent:
+            raise HTTPFailure(429, "quota_exceeded", "concurrent request quota reached")
+        if self._open >= self.config.max_connections:
+            raise HTTPFailure(503, "overloaded", "too many open requests")
+        self._open += 1
+        self._by_principal[principal.name] += 1
+
+    def release(self, principal: Principal) -> None:
+        self._open -= 1
+        self._by_principal[principal.name] -= 1
+        if not self._by_principal[principal.name]:
+            del self._by_principal[principal.name]
+
+    async def finalize(self, terminal: TerminalEvent, token_ids: list[int]) -> dict[str, Any]:
+        text: str | None = None
+        if terminal.reason.successful:
+            with contextlib.suppress(HTTPFailure):
+                text = await self.tokenizer.decode(token_ids)
+        return {
+            "request_id": terminal.request_id,
+            "reason": terminal.reason.value,
+            "error_code": terminal.error_code,
+            "text": text,
+            "usage": {
+                "prompt_tokens": terminal.prompt_tokens,
+                "sampled_tokens": terminal.sampled_tokens,
+                "transmitted_tokens": len(token_ids),
+                "cached_prompt_tokens": terminal.cached_prompt_tokens,
+                "dropped_events": terminal.dropped_events,
+            },
+        }
+
+
+def encode_event(name: str, data: Mapping[str, Any]) -> bytes:
+    return f"event: {name}\ndata: {json.dumps(data, separators=(',', ':'), ensure_ascii=False)}\n\n".encode()
+
+
+async def wait_for_disconnect(receive: Receive) -> None:
+    while (await receive())["type"] != "http.disconnect":
+        pass
+
+
+async def cancel_and_wait(*tasks: asyncio.Task[Any]) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class EventStream(Response):
+    media_type = "text/event-stream"
+
+    def __init__(self, transport: Transport, handle: RequestHandle, principal: Principal) -> None:
+        super().__init__(headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        del self.headers["content-length"]
+        self._transport = transport
+        self._handle = handle
+        self._principal = principal
