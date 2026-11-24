@@ -217,3 +217,123 @@ class EventStream(Response):
         self._transport = transport
         self._handle = handle
         self._principal = principal
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        pump = asyncio.create_task(self._pump(send))
+        watcher = asyncio.create_task(wait_for_disconnect(receive))
+        try:
+            await asyncio.wait({pump, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            if pump.done():
+                pump.result()
+        finally:
+            self._transport.engine.cancel(self._handle.request_id)
+            self._transport.release(self._principal)
+            await cancel_and_wait(pump, watcher)
+
+    async def _pump(self, send: Send) -> None:
+        subscription = Subscription(self._handle)
+        token_ids: list[int] = []
+        try:
+            await self._send(
+                send, {"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers}
+            )
+            terminal = None
+            while terminal is None:
+                events, terminal = await subscription.next()
+                frames = [
+                    encode_event("token", {"index": event.index, "token_id": event.token_id}) for event in events
+                ]
+                token_ids.extend(event.token_id for event in events)
+                if terminal is not None:
+                    frames.append(encode_event("terminal", await self._transport.finalize(terminal, token_ids)))
+                if frames:
+                    body = {"type": "http.response.body", "body": b"".join(frames), "more_body": terminal is None}
+                    await self._send(send, body)
+        finally:
+            subscription.close()
+
+    async def _send(self, send: Send, message: dict[str, Any]) -> None:
+        await asyncio.wait_for(send(message), self._transport.config.send_timeout_s)
+
+
+class Authenticator:
+    def __init__(self, config: ServerConfig, environ: Mapping[str, str]) -> None:
+        self._anonymous = Principal("default", config.max_connections)
+        self._keys: list[tuple[bytes, Principal]] = []
+        for key in config.api_keys:
+            secret = environ.get(key.key_env)
+            if not secret:
+                raise ValueError(f"environment variable {key.key_env} is not set")
+            self._keys.append((self._digest(secret), Principal(key.name, key.max_concurrent)))
+
+    def authenticate(self, request: Request) -> Principal:
+        if not self._keys:
+            return self._anonymous
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        presented = self._digest(token)
+        matched = [who for digest, who in self._keys if hmac.compare_digest(digest, presented)]
+        if scheme.lower() != "bearer" or not matched:
+            raise HTTPFailure(401, "unauthorized", "missing or invalid API key")
+        return matched[0]
+
+    @staticmethod
+    def _digest(value: str) -> bytes:
+        return hashlib.sha256(value.encode("utf-8", "surrogateescape")).digest()
+
+
+async def read_body(request: Request, limit: int) -> bytes:
+    declared = request.headers.get("content-length")
+    if declared is not None and declared.isdigit() and int(declared) > limit:
+        raise HTTPFailure(413, "body_too_large", f"request body exceeds {limit} bytes")
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise HTTPFailure(413, "body_too_large", f"request body exceeds {limit} bytes")
+    return bytes(body)
+
+
+def parse_request(body: bytes) -> GenerateRequest:
+    try:
+        return GenerateRequest.model_validate_json(body)
+    except ValidationError as exc:
+        details = [
+            f"{'.'.join(map(str, item['loc'])) or 'body'}: {item['msg']}"
+            for item in exc.errors(include_input=False, include_url=False, include_context=False)[:5]
+        ]
+        raise HTTPFailure(400, "invalid_request", "; ".join(details)) from None
+
+
+def create_app(
+    engine: Engine,
+    tokenizer: Tokenizer,
+    config: ServerConfig,
+    model_name: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    on_failure: Callable[[], None] | None = None,
+) -> FastAPI:
+    authenticator = Authenticator(config, os.environ if environ is None else environ)
+    pool = TokenizerPool(tokenizer, config)
+    transport = Transport(engine, pool, config)
+
+    async def watch_engine() -> None:
+        while engine.health().state != EngineState.FAILED:
+            await asyncio.sleep(0.2)
+        await asyncio.sleep(1.0)
+        if on_failure is not None:
+            on_failure()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        engine.start()
+        watcher = asyncio.create_task(watch_engine())
+        try:
+            yield
+        finally:
+            await cancel_and_wait(watcher)
+            stopped = await asyncio.to_thread(engine.shutdown, 0.0, config.drain_timeout_s + 5.0)
+            pool.close()
+            if stopped and config.trace_path is not None:
+                lines = "".join(json.dumps(asdict(record)) + "\n" for record in engine.trace)
+                await asyncio.to_thread(config.trace_path.write_text, lines, "utf-8")
