@@ -337,3 +337,101 @@ def create_app(
             if stopped and config.trace_path is not None:
                 lines = "".join(json.dumps(asdict(record)) + "\n" for record in engine.trace)
                 await asyncio.to_thread(config.trace_path.write_text, lines, "utf-8")
+
+    app = FastAPI(title="mini-vllm", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.exception_handler(HTTPFailure)
+    async def handle_http_failure(_: Request, exc: HTTPFailure) -> JSONResponse:
+        return exc.response()
+
+    @app.exception_handler(MiniVLLMError)
+    async def handle_engine_error(_: Request, exc: MiniVLLMError) -> JSONResponse:
+        return translate(exc).response()
+
+    @app.post("/v1/generate")
+    async def generate(request: Request) -> Response:
+        received_at = time.monotonic()
+        principal = authenticator.authenticate(request)
+        transport.acquire(principal)
+        streaming = False
+        try:
+            spec, stream = await prepare(request, principal, received_at)
+            handle = engine.submit(spec)
+            if stream:
+                streaming = True
+                return EventStream(transport, handle, principal)
+            return await respond(request, handle)
+        finally:
+            if not streaming:
+                transport.release(principal)
+
+    async def prepare(request: Request, principal: Principal, received_at: float) -> tuple[RequestSpec, bool]:
+        try:
+            body = await asyncio.wait_for(read_body(request, config.max_body_bytes), config.body_timeout_s)
+        except TimeoutError:
+            raise HTTPFailure(408, "body_timeout", "request body was not received in time") from None
+        payload = parse_request(body)
+        if payload.model is not None and payload.model != model_name:
+            raise HTTPFailure(400, "unknown_model", "the requested model is not served")
+        timeout = config.default_timeout_s if payload.timeout_s is None else payload.timeout_s
+        if timeout > config.max_timeout_s:
+            raise HTTPFailure(400, "invalid_request", f"timeout_s must not exceed {config.max_timeout_s}")
+        if payload.input_ids is not None:
+            prompt_ids = tuple(payload.input_ids)
+        else:
+            prompt_ids = await pool.encode(payload.prompt or "")
+        spec = RequestSpec(
+            request_id=uuid.uuid4().hex,
+            prompt_ids=prompt_ids,
+            max_new_tokens=payload.max_new_tokens or min(DEFAULT_MAX_NEW_TOKENS, engine.config.max_output),
+            received_at=received_at,
+            deadline=received_at + timeout,
+            sampling=SamplingParams(payload.temperature, payload.top_p, payload.seed, payload.ignore_eos),
+            scope=principal.name,
+        )
+        return spec, payload.stream
+
+    async def respond(request: Request, handle: RequestHandle) -> Response:
+        collector = asyncio.create_task(collect(handle))
+        watcher = asyncio.create_task(wait_for_disconnect(request.receive))
+        try:
+            await asyncio.wait({collector, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            if not collector.done():
+                return Response(status_code=499)
+            token_ids, terminal = collector.result()
+        finally:
+            engine.cancel(handle.request_id)
+            await cancel_and_wait(collector, watcher)
+        body = await transport.finalize(terminal, token_ids)
+        body["token_ids"] = token_ids
+        return JSONResponse(body, status_code=_STATUS.get(terminal.reason, 200))
+
+    async def collect(handle: RequestHandle) -> tuple[list[int], TerminalEvent]:
+        subscription = Subscription(handle)
+        token_ids: list[int] = []
+        try:
+            while True:
+                events, terminal = await subscription.next()
+                token_ids.extend(event.token_id for event in events)
+                if terminal is not None:
+                    return token_ids, terminal
+        finally:
+            subscription.close()
+
+    @app.get("/healthz")
+    async def healthz() -> JSONResponse:
+        health = engine.health()
+        alive = health.state != EngineState.FAILED and not health.stalled
+        return JSONResponse(asdict(health), status_code=200 if alive else 503)
+
+    @app.get("/readyz")
+    async def readyz() -> JSONResponse:
+        ready = engine.health().ready
+        return JSONResponse({"ready": ready}, status_code=200 if ready else 503)
+
+    @app.get("/metrics")
+    async def metrics(request: Request) -> Response:
+        authenticator.authenticate(request)
+        return Response(engine.metrics.render(), media_type="text/plain; version=0.0.4; charset=utf-8")
+
+    return app
