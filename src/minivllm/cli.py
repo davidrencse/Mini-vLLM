@@ -47,3 +47,53 @@ def _parser() -> argparse.ArgumentParser:
 def _generate(config: ServiceConfig, args: argparse.Namespace) -> int:
     from minivllm.offline import generate
     from minivllm.runtime import build_service
+
+    service = build_service(config)
+    if args.prompt is not None:
+        prompts = [service.tokenizer.encode(text) for text in args.prompt]
+    else:
+        prompts = [tuple(int(part) for part in text.split(",")) for text in args.input_ids]
+    sampling = SamplingParams(args.temperature, args.top_p, args.seed)
+    try:
+        completions = generate(service.engine, prompts, args.max_new_tokens, sampling)
+    finally:
+        service.engine.shutdown()
+    for completion in completions:
+        record = {
+            "text": service.tokenizer.decode(completion.token_ids),
+            "token_ids": completion.token_ids,
+            "reason": completion.reason.value,
+        }
+        print(json.dumps(record, ensure_ascii=False))
+    return 0 if all(completion.reason.successful for completion in completions) else 1
+
+
+def _supervise(config: ServiceConfig, args: argparse.Namespace) -> int:
+    from minivllm.supervisor import Supervisor
+
+    command = [sys.executable, "-m", "minivllm", "serve", "--config", str(args.config)]
+    for key, value in args.overrides:
+        command += ["--set", f"{key}={json.dumps(value)}"]
+    host = f"[{config.server.host}]" if ":" in config.server.host else config.server.host
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    supervisor = Supervisor(command, f"http://{host}:{config.server.port}", config.supervisor)
+    supervisor.install_signal_handlers()
+    return supervisor.run()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    try:
+        config = ServiceConfig.load(args.config, dict(args.overrides))
+        if args.command == "generate":
+            return _generate(config, args)
+        if args.command == "supervise":
+            return _supervise(config, args)
+        from minivllm.server import serve
+
+        return serve(config)
+    except (MiniVLLMError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
