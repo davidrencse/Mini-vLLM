@@ -62,3 +62,42 @@ class Supervisor:
                 if self._stop.wait(backoff):
                     return 0
                 backoff = min(max(backoff, 0.1) * 2, config.max_backoff_s)
+
+    def _watch(self, process: subprocess.Popen[bytes], probe: Callable[[str], bool]) -> str:
+        config = self._config
+        startup_deadline = time.monotonic() + config.startup_timeout_s
+        ready = False
+        failures = 0
+        while not self._stop.wait(config.poll_interval_s):
+            code = process.poll()
+            if code is not None:
+                return f"exited with status {code}"
+            if not ready:
+                ready = probe("/readyz")
+                if not ready and time.monotonic() > startup_deadline:
+                    return "startup timed out"
+                continue
+            failures = 0 if probe("/healthz") else failures + 1
+            if failures >= config.failure_threshold:
+                return "health checks failed"
+        return "stop requested"
+
+    @staticmethod
+    def _probe(client: httpx.Client, path: str) -> bool:
+        try:
+            return client.get(path).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def _terminate(self, process: subprocess.Popen[bytes], graceful: bool) -> None:
+        if process.poll() is not None:
+            return
+        if graceful:
+            process.terminate()
+            try:
+                process.wait(self._config.stop_timeout_s)
+                return
+            except subprocess.TimeoutExpired:
+                logger.error("worker pid=%d ignored termination", process.pid)
+        process.kill()
+        process.wait()
