@@ -40,3 +40,40 @@ def free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return int(probe.getsockname()[1])
+
+
+@contextlib.contextmanager
+def serving(engine: Engine, config: ServerConfig | None = None, **kwargs: Any) -> Iterator[str]:
+    port = free_port()
+    app = create_app(engine, StubTokenizer(), config or ServerConfig(), "tiny", **kwargs)
+    server = uvicorn.Server(uvicorn.Config(app, port=port, log_level="error", timeout_graceful_shutdown=2))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    expires = time.monotonic() + 10
+    while not server.started:
+        assert thread.is_alive()
+        assert time.monotonic() < expires
+        time.sleep(0.01)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(15)
+        assert not thread.is_alive()
+
+
+def parse_events(lines: Any) -> list[tuple[str, dict[str, Any]]]:
+    events, name = [], ""
+    for line in lines:
+        if line.startswith("event: "):
+            name = line[7:]
+        elif line.startswith("data: "):
+            events.append((name, json.loads(line[6:])))
+    return events
+
+
+def eventually(predicate: Any, timeout: float = 5.0) -> None:
+    expires = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < expires, "condition was not reached in time"
+        time.sleep(0.01)
