@@ -45,3 +45,48 @@ def test_idle_engine_does_not_spin():
     engine.start()
     calls = 0
     original = engine._step
+
+    def counted():
+        nonlocal calls
+        calls += 1
+        return original()
+
+    engine._step = counted
+    time.sleep(1.2)
+    assert calls <= 3
+    engine.shutdown()
+
+
+def test_waiting_deadline_wakes_the_engine():
+    runner = FakeRunner()
+    engine = fake_engine(runner, clock=time.monotonic)
+    engine.start()
+    expired = engine.submit(now_request([2], 3, timeout=-1.0))
+    assert expired.collect(2)[1].reason is FinishReason.DEADLINE
+    assert runner.plans == []
+    engine.shutdown()
+
+
+def test_hung_step_is_reported_as_stalled():
+    runner = GatedRunner()
+    engine = fake_engine(runner, clock=time.monotonic, step_timeout_s=0.2)
+    engine.start()
+    handle = engine.submit(now_request([2], 1))
+    eventually(lambda: engine.health().stalled)
+    assert not engine.health().ready
+    assert not engine.shutdown(0.0, 0.1)
+    runner.release.set()
+    assert handle.collect(5)[1].reason is FinishReason.CANCELLED
+    eventually(lambda: engine.health().state == "stopped")
+
+
+def test_shutdown_cancels_after_the_drain_window():
+    engine = fake_engine(FakeRunner(), clock=time.monotonic)
+    runner = engine._runner
+    runner.before = lambda _plan: time.sleep(0.05)
+    engine.start()
+    handle = engine.submit(now_request([2], 32))
+    started = time.monotonic()
+    assert engine.shutdown(drain_timeout=0.3)
+    assert time.monotonic() - started < 1.5
+    assert handle.collect(1)[1].reason is FinishReason.CANCELLED
