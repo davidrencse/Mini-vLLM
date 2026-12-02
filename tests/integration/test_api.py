@@ -176,3 +176,89 @@ async def test_stalled_reader_is_dropped_without_blocking_the_engine():
         if message["type"] == "http.response.body":
             stalled.set()
             await asyncio.Event().wait()
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    stream_task = asyncio.create_task(EventStream(transport, handle, principal)({}, receive, send))
+    await stalled.wait()
+    other = engine.submit(request([4], 20, now=time.monotonic(), timeout=30))
+    received = 0
+    terminal = None
+    while terminal is None:
+        await asyncio.sleep(0.001)
+        events, terminal = other.drain()
+        received += len(events)
+    assert received == 20
+    with pytest.raises(TimeoutError):
+        await stream_task
+    assert engine.pool.stats().credits == 0
+    transport.acquire(principal)
+    engine.shutdown()
+
+
+def test_keys_scope_quota_and_authorization():
+    runner = GatedRunner()
+    keys = (ApiKey(name="alpha", key_env="ALPHA", max_concurrent=1), ApiKey(name="beta", key_env="BETA"))
+    config = ServerConfig(api_keys=keys)
+    environ = {"ALPHA": "one", "BETA": "two"}
+    payload = {"input_ids": [3], "max_new_tokens": 1}
+    with serving(live_engine(runner), config, environ=environ) as base, ThreadPoolExecutor(2) as pool:
+        url = f"{base}/v1/generate"
+        alpha, beta = ({"Authorization": f"Bearer {key}"} for key in ("one", "two"))
+        assert httpx.post(url, json=payload).status_code == 401
+        assert httpx.post(url, json=payload, headers={"Authorization": "Bearer three"}).status_code == 401
+        assert httpx.get(f"{base}/metrics").status_code == 401
+        held = pool.submit(httpx.post, url, json=payload, headers=alpha)
+        assert runner.entered.wait(5)
+        assert httpx.post(url, json=payload, headers=alpha).status_code == 429
+        other = pool.submit(httpx.post, url, json=payload, headers=beta)
+        time.sleep(0.1)
+        runner.release.set()
+        assert held.result().status_code == other.result().status_code == 200
+
+
+def test_missing_key_material_fails_startup():
+    config = ServerConfig(api_keys=(ApiKey(name="alpha", key_env="ALPHA"),))
+    with pytest.raises(ValueError, match="ALPHA"), serving(live_engine(), config, environ={}):
+        pass
+
+
+def test_tokenizer_timeout_is_bounded():
+    with serving(live_engine(), ServerConfig(tokenizer_timeout_s=0.1)) as base:
+        response = httpx.post(f"{base}/v1/generate", json={"prompt": "slow"})
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "tokenizer_timeout"
+
+
+def test_engine_failure_ends_streams_and_requests_exit():
+    runner = PacedRunner(0.01)
+    engine = live_engine(runner)
+    failures = []
+
+    def explode(plan):
+        if plan.step_id == 4:
+            raise RuntimeError("device lost")
+
+    runner.before = explode
+    with serving(engine, on_failure=lambda: failures.append(1)) as base:
+        events = stream(base, {"input_ids": [3], "max_new_tokens": 20})
+        assert [name for name, _ in events] == ["token"] * 3 + ["terminal"]
+        assert events[-1][1]["error_code"] == "engine_failed"
+        assert httpx.get(f"{base}/healthz").status_code == 503
+        assert httpx.get(f"{base}/readyz").status_code == 503
+        assert httpx.post(f"{base}/v1/generate", json={"input_ids": [3]}).status_code == 503
+        eventually(lambda: failures == [1])
+
+
+def test_shutdown_drains_running_requests(tmp_path):
+    engine = live_engine(PacedRunner(0.01), trace_steps=100)
+    trace = tmp_path / "trace.jsonl"
+    with ThreadPoolExecutor(1) as pool:
+        with serving(engine, ServerConfig(trace_path=trace)) as base:
+            pending = pool.submit(stream, base, {"input_ids": [3], "max_new_tokens": 30})
+            eventually(lambda: engine.scheduler.active_count == 1)
+        assert pending.result()[-1][1]["reason"] == "completed_length"
+    assert engine.health().state == "stopped"
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert sum(record["sampled_tokens"] for record in records) == 30
