@@ -86,3 +86,93 @@ def test_malformed_and_oversized_bodies(shared_server):
     assert httpx.post(url, content=b"x" * 5000).status_code == 413
     assert httpx.post(url, content=iter([b"x" * 1500] * 3)).status_code == 413
 
+
+def test_stalled_body_times_out(shared_server):
+    host, port = shared_server.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port))) as client:
+        client.sendall(b"POST /v1/generate HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{")
+        client.settimeout(5)
+        assert b" 408 " in client.recv(4096)
+
+
+def test_health_and_metrics(shared_server):
+    assert httpx.get(f"{shared_server}/readyz").status_code == 200
+    health = httpx.get(f"{shared_server}/healthz").json()
+    assert health["state"] == "ready"
+    assert health["backend"] == "fake"
+    httpx.post(f"{shared_server}/v1/generate", json={"input_ids": [3], "max_new_tokens": 2})
+    text = httpx.get(f"{shared_server}/metrics").text
+    assert 'minivllm_requests_finished_total{backend="fake",model="model",outcome="completed_length"}' in text
+
+
+def test_disconnect_releases_the_sequence():
+    engine = live_engine(PacedRunner(0.02))
+    with serving(engine) as base:
+        payload = {"input_ids": [3], "max_new_tokens": 32, "stream": True}
+        with httpx.stream("POST", f"{base}/v1/generate", json=payload) as response:
+            next(response.iter_lines())
+            assert engine.scheduler.active_count == 1
+        eventually(lambda: engine.pool.stats().credits == 0)
+        with pytest.raises(httpx.ReadTimeout):
+            httpx.post(f"{base}/v1/generate", json={"input_ids": [3], "max_new_tokens": 32}, timeout=0.1)
+        eventually(lambda: engine.pool.stats().credits == 0)
+        assert engine.health().ready
+
+
+def test_blocks_are_not_recycled_until_the_step_completes():
+    runner = GatedRunner()
+    engine = live_engine(runner)
+    with serving(engine) as base:
+        with pytest.raises(httpx.ReadTimeout):
+            httpx.post(f"{base}/v1/generate", json={"input_ids": [3], "max_new_tokens": 4}, timeout=0.3)
+        assert runner.entered.is_set()
+        time.sleep(0.2)
+        assert engine.pool.stats().live == 1
+        runner.release.set()
+        eventually(lambda: engine.pool.stats().live == 0)
+
+
+def test_deadlines_map_to_transport_errors():
+    with serving(live_engine(PacedRunner(0.05))) as base:
+        payload = {"input_ids": [3], "max_new_tokens": 32, "timeout_s": 0.3}
+        response = httpx.post(f"{base}/v1/generate", json=payload)
+        assert response.status_code == 504
+        assert response.json()["reason"] == "deadline"
+        events = stream(base, payload)
+        assert events[-1][0] == "terminal"
+        assert events[-1][1]["reason"] == "deadline"
+        assert events[-1][1]["text"] is None
+
+
+def test_overload_is_rejected_and_cancellation_still_works():
+    runner = GatedRunner()
+    engine = live_engine(runner, max_active=1, max_waiting=1)
+    with serving(engine) as base, ThreadPoolExecutor(2) as pool:
+        payload = {"input_ids": [3], "max_new_tokens": 2}
+        first = pool.submit(httpx.post, f"{base}/v1/generate", json=payload)
+        assert runner.entered.wait(5)
+        second = pool.submit(httpx.post, f"{base}/v1/generate", json=payload)
+        eventually(lambda: len(engine._live) == 2)
+        rejected = httpx.post(f"{base}/v1/generate", json=payload)
+        assert rejected.status_code == 503
+        assert rejected.json()["error"]["code"] == "overloaded"
+        waiting = next(reversed(engine._live))
+        assert engine.cancel(waiting)
+        runner.release.set()
+        assert first.result().status_code == 200
+        assert second.result().status_code == 503
+
+
+async def test_stalled_reader_is_dropped_without_blocking_the_engine():
+    engine = live_engine(PacedRunner(0.001), max_output_events=4)
+    engine.start()
+    transport = Transport(engine, TokenizerPool(StubTokenizer(), ServerConfig()), ServerConfig(send_timeout_s=0.3))
+    principal = Principal("default", 1)
+    transport.acquire(principal)
+    handle = engine.submit(request([3], 32, now=time.monotonic(), timeout=30))
+    stalled = asyncio.Event()
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            stalled.set()
+            await asyncio.Event().wait()
