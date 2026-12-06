@@ -95,3 +95,80 @@ def test_full_precision_logits_match_exactly(checkpoint, tokenizer):
     exact = Qwen2Model(geometry, state, 2048, torch.float32, device)
     actual = chunked_logits(exact, BackendName.REFERENCE, tokens, 37)
     torch.testing.assert_close(actual, expected, atol=FP32_ERROR, rtol=0)
+
+
+def test_concurrent_greedy_matches_the_reference(model, reference, tokenizer, checkpoint, backend):
+    engine = make_engine(model, checkpoint, backend)
+    prompts = [tokenizer.encode(text) for text in TEXTS]
+    completions = generate(engine, prompts, 32)
+    eos = sorted(load_eos_ids(checkpoint, model.geometry.vocab_size))
+    for prompt, completion in zip(prompts, completions, strict=True):
+        ids = torch.tensor([prompt], device=reference.device)
+        expected = reference.generate(
+            ids,
+            attention_mask=torch.ones_like(ids),
+            max_new_tokens=32,
+            do_sample=False,
+            repetition_penalty=1.0,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            eos_token_id=eos,
+            pad_token_id=eos[0],
+        )[0, len(prompt) :].tolist()
+        assert_greedy_equivalent(reference, prompt, completion.token_ids, expected)
+    assert engine.pool.stats().live == 0
+
+
+def test_prefix_cache_preserves_real_outputs(model, reference, tokenizer, checkpoint):
+    shared = TEXTS[3]
+    prompts = [tokenizer.encode(shared + suffix) for suffix in ("One day", "His boat", "The storm")]
+    plain = generate(make_engine(model, checkpoint, BackendName.PAGED), prompts, 24)
+    engine = make_engine(model, checkpoint, BackendName.PAGED, prefix_cache=True)
+    cached = [generate(engine, [prompt], 24)[0] for prompt in prompts]
+    assert cached[0].terminal.cached_prompt_tokens == 0
+    assert all(item.terminal.cached_prompt_tokens >= 128 for item in cached[1:])
+    for prompt, expected, actual in zip(prompts, plain, cached, strict=True):
+        assert_greedy_equivalent(reference, prompt, actual.token_ids, expected.token_ids)
+
+
+def test_seeded_sampling_is_reproducible(model, tokenizer, checkpoint):
+    prompt = tokenizer.encode(TEXTS[0])
+    engine = make_engine(model, checkpoint, BackendName.PAGED)
+    sampling = SamplingParams(temperature=0.8, top_p=0.9, seed=11)
+    first, second = (generate(engine, [prompt], 24, sampling)[0].token_ids for _ in range(2))
+    assert first == second
+    other = generate(engine, [prompt], 24, SamplingParams(temperature=0.8, top_p=0.9, seed=12))[0].token_ids
+    assert first != other
+
+
+def test_sustained_load_keeps_memory_flat(model, checkpoint):
+    engine = make_engine(model, checkpoint, BackendName.PAGED, num_blocks=1024)
+    generator = torch.Generator().manual_seed(0)
+    sampling = SamplingParams(ignore_eos=True)
+
+    def wave(count):
+        lengths = torch.randint(1, 900, (count,), generator=generator).tolist()
+        prompts = [torch.randint(0, 150000, (n,), generator=generator).tolist() for n in lengths]
+        assert all(item.reason.successful for item in generate(engine, prompts, 8, sampling))
+        engine.pool.check()
+        assert engine.pool.stats().live == 0
+
+    wave(64)
+    allocated = torch.cuda.memory_allocated()
+    reserved = torch.cuda.memory_reserved()
+    started = time.monotonic()
+    while time.monotonic() - started < 12:
+        wave(64)
+    assert torch.cuda.memory_allocated() <= allocated + (1 << 20)
+    assert torch.cuda.memory_reserved() <= reserved + (64 << 20)
+
+
+def test_pool_sizing_leaves_the_requested_margin(model):
+    config = EngineConfig(memory_margin_bytes=1 << 30)
+    blocks, transient = size_pool(model, config)
+    assert blocks >= config.max_blocks_per_request
+    assert transient > 0
+    before = torch.cuda.memory_allocated()
+    runner = build_runner(model, config, blocks)
+    assert torch.cuda.memory_allocated() - before >= runner.store.payload_bytes
