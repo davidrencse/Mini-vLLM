@@ -59,3 +59,51 @@ def percentiles(values: Sequence[float]) -> dict[str, float | int]:
         "p95": float(p95),
         "p99": float(p99),
     }
+
+
+def token_gaps(outcomes: Sequence[Outcome]) -> list[float]:
+    return [
+        later - earlier
+        for outcome in outcomes
+        if outcome.success
+        for earlier, later in zip(outcome.token_times_s, outcome.token_times_s[1:], strict=False)
+    ]
+
+
+def summarize(outcomes: Sequence[Outcome], slo: SLO, window_s: float) -> dict[str, object]:
+    good = sum(slo.met(outcome) for outcome in outcomes)
+    ends = [outcome.finished_s for outcome in outcomes if outcome.finished_s is not None]
+    span = max([window_s, *ends])
+    delivered = sum(len(outcome.token_times_s) for outcome in outcomes)
+    reasons: dict[str, int] = {}
+    for outcome in outcomes:
+        reasons[outcome.reason] = reasons.get(outcome.reason, 0) + 1
+    return {
+        "offered": len(outcomes),
+        "completed": sum(outcome.success for outcome in outcomes),
+        "reasons": reasons,
+        "slo_attainment": good / len(outcomes) if outcomes else None,
+        "goodput_rps": good / window_s,
+        "completed_rps": sum(outcome.success for outcome in outcomes) / span,
+        "output_tokens_per_s": delivered / span,
+        "wall_s": span,
+        "ttft_s": percentiles([v for o in outcomes if (v := o.ttft_s) is not None]),
+        "tpot_s": percentiles([v for o in outcomes if (v := o.tpot_s) is not None]),
+        "token_gap_s": percentiles(token_gaps(outcomes)),
+        "e2e_s": percentiles([v for o in outcomes if (v := o.e2e_s) is not None]),
+        "send_lag_s": percentiles([o.sent_s - o.scheduled_s for o in outcomes]),
+        "cached_prompt_fraction": sum(o.cached_tokens for o in outcomes)
+        / max(1, sum(o.prompt_tokens for o in outcomes)),
+    }
+
+
+def paired_interval(
+    baseline: Sequence[float], candidate: Sequence[float], seed: int = 0, samples: int = 10000
+) -> dict[str, float | int]:
+    if len(baseline) != len(candidate) or not baseline:
+        raise ValueError("paired comparison requires equally sized non-empty runs")
+    differences = np.asarray(candidate) - np.asarray(baseline)
+    rng = np.random.default_rng(seed)
+    draws = rng.choice(differences, (samples, len(differences))).mean(axis=1)
+    low, high = np.percentile(draws, [2.5, 97.5])
+    return {"runs": len(differences), "mean": float(differences.mean()), "low": float(low), "high": float(high)}
