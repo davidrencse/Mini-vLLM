@@ -98,3 +98,40 @@ def build(directory: Path, baseline: str) -> dict[str, Any]:
                         )
             cells[cell][variant] = entry
     return {"baseline": baseline, "invalid_runs": invalid, "cells": cells, "capacity": capacity(directory)}
+
+
+def render(report: dict[str, Any]) -> str:
+    lines = []
+    columns = ("good", "gput", "tok/s", "ttft50", "ttft95", "tpot50", "gap99")
+    header = f"{'variant':18s}{'n':>3s}" + "".join(f"{name:>8s}" for name in columns)
+    for cell, variants in report["cells"].items():
+        lines += [f"\n{cell}", header]
+        for name, entry in variants.items():
+
+            def mean(metric: str, scale: float = 1.0, entry: dict[str, Any] = entry) -> float:
+                return scale * float(entry.get(metric, {}).get("mean", float("nan")))
+
+            lines.append(
+                f"{name:18s}{entry['runs']:3d}{mean('slo_attainment'):8.3f}{mean('goodput_rps'):8.2f}"
+                f"{mean('output_tokens_per_s'):8.0f}{mean('ttft_p50_s', 1e3):8.0f}{mean('ttft_p95_s', 1e3):8.0f}"
+                f"{mean('tpot_p50_s', 1e3):8.1f}{mean('token_gap_p99_s', 1e3):8.1f}"
+            )
+    lines.append("\ncapacity")
+    for name, entry in report["capacity"].items():
+        lines.append(f"{name:18s}" + " ".join(f"{key}={value:.4g}" for key, value in entry.items()))
+    lines.append(f"\ninvalid runs: {len(report['invalid_runs'])}")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--baseline", default="chunked")
+    args = parser.parse_args()
+    report = build(args.directory, args.baseline)
+    (args.directory / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(render(report))
+
+
+if __name__ == "__main__":
+    main()
