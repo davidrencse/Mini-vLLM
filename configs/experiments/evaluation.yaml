@@ -1,0 +1,18 @@
+variants:
+  chunked: {}
+  gather: {overrides: {engine.backend: reference}}
+  fixed: {overrides: {engine.policy: fixed}}
+  full_prefill: {overrides: {engine.policy: full_prefill}}
+  vllm_aligned:
+    engine: vllm
+    args: [--dtype, bfloat16, --max-model-len, "2048", --max-num-seqs, "32", --max-num-batched-tokens, "256", --block-size, "16", --gpu-memory-utilization, "0.6", --no-enable-prefix-caching, --generation-config, vllm]
+  vllm_default:
+    engine: vllm
+    args: [--dtype, bfloat16, --max-model-len, "2048", --gpu-memory-utilization, "0.6", --no-enable-prefix-caching, --generation-config, vllm]
+cells:
+  - {workload: mixed, rate: 8}
+  - {workload: mixed, rate: 16}
+  - {workload: mixed, rate: 24}
+seeds: [1, 2, 3, 4, 5]
+window_s: 8
+slo: {ttft_s: 0.5, tpot_s: 0.03, e2e_s: 30}
