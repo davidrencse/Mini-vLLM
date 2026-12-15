@@ -86,3 +86,76 @@ def environment() -> dict[str, Any]:
         "gpu": gpu_state(),
         "packages": packages,
     }
+
+
+async def measure(
+    base_url: str, variant: Variant, model: str, experiment: Experiment, seed: int, output: Path
+) -> None:
+    slo = SLO(**experiment.slo.model_dump())
+    warmup = generate("mixed", 10_000 + seed, 8, 2)
+    await run_open_loop(base_url, variant.protocol, model, warmup, experiment.timeout_s)
+    order = list(experiment.cells)
+    random.Random(f"{seed}/{variant.name}").shuffle(order)
+    for cell in order:
+        requests = generate(cell.workload, seed, cell.rate, experiment.window_s, cell.burst)
+        before = gpu_state()
+        outcomes = await run_open_loop(base_url, variant.protocol, model, requests, experiment.timeout_s)
+        summary = summarize(outcomes, slo, experiment.window_s)
+        lag = summary["send_lag_s"]
+        assert isinstance(lag, dict)
+        valid = bool(outcomes) and lag["p99"] <= experiment.max_send_lag_s
+        record = {
+            "variant": variant.name,
+            "cell": cell.name,
+            "seed": seed,
+            "valid": valid,
+            "gpu_before": before,
+            "summary": summary,
+            "outcomes": [asdict(outcome) for outcome in outcomes],
+        }
+        with (output / "runs.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
+        print(
+            f"seed={seed} {variant.name:16s} {cell.name:18s} valid={valid} "
+            f"good={summary['slo_attainment']:.3f} tok/s={summary['output_tokens_per_s']:.0f}",
+            flush=True,
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--experiment", type=Path, required=True)
+    parser.add_argument("--config", type=Path, default=Path("configs/qwen2.5-0.5b.yaml"))
+    parser.add_argument("--model-path", type=Path, required=True)
+    parser.add_argument("--vllm", default="vllm")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    experiment = Experiment.model_validate(yaml.safe_load(args.experiment.read_text(encoding="utf-8")))
+    args.output.mkdir(parents=True, exist_ok=False)
+    manifest = {
+        "environment": environment(),
+        "experiment": experiment.model_dump(mode="json"),
+        "service": ServiceConfig.load(args.config).model_dump(mode="json"),
+    }
+    (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    variants = [
+        Variant(
+            name,
+            "vllm" if spec.engine == "vllm" else "minivllm",
+            tuple(spec.overrides.items()),
+            spec.args,
+        )
+        for name, spec in experiment.variants.items()
+    ]
+    for seed in experiment.seeds:
+        order = list(variants)
+        random.Random(seed).shuffle(order)
+        for variant in order:
+            stem = f"{variant.name}-{seed}"
+            trace, log = args.output / f"{stem}.trace.jsonl", args.output / f"{stem}.log"
+            with running(variant, args.config, args.model_path, trace, log, args.vllm) as base_url:
+                asyncio.run(measure(base_url, variant, str(args.model_path), experiment, seed, args.output))
+
+
+if __name__ == "__main__":
+    main()
