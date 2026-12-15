@@ -1,0 +1,11 @@
+variants:
+  chunked: {}
+  chunk_32: {overrides: {engine.max_prefill_chunk: 32}}
+  chunk_224: {overrides: {engine.max_prefill_chunk: 224}}
+  prefix_cache: {overrides: {engine.prefix_cache: true}}
+cells:
+  - {workload: mixed, rate: 16}
+  - {workload: shared_prefix, rate: 12}
+seeds: [1, 2, 3, 4, 5]
+window_s: 8
+slo: {ttft_s: 0.5, tpot_s: 0.03, e2e_s: 30}
