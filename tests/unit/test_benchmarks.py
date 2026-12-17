@@ -37,3 +37,34 @@ def test_failures_stay_in_the_denominator():
     assert summary["slo_attainment"] == 0.25
     assert summary["goodput_rps"] == 0.5
     assert summary["ttft_s"]["count"] == 2
+
+
+def test_readers_count_tokens_not_packets():
+    native = _Reader("native")
+    native.feed('{"index":0,"token_id":5}', 1.0)
+    native.feed('{"index":1,"token_id":6}', 1.0)
+    assert not native.success
+    native.feed('{"reason":"completed_eos","usage":{"cached_prompt_tokens":3}}', 1.1)
+    assert (native.times, native.success, native.cached) == ([1.0, 1.0], True, 3)
+    external = _Reader("vllm")
+    external.feed('{"choices":[{"token_ids":[1,2],"text":"","finish_reason":null}]}', 2.0)
+    external.feed('{"choices":[{"token_ids":[3],"text":"x","finish_reason":"length"}]}', 3.0)
+    external.feed("[DONE]", 4.0)
+    assert (external.times, external.success) == ([2.0, 2.0, 3.0], True)
+
+
+def test_workloads_are_reproducible_and_admissible():
+    for name in ("short", "long", "mixed", "shared_prefix"):
+        first = generate(name, 7, 20, 5)
+        assert first == generate(name, 7, 20, 5)
+        assert first != generate(name, 8, 20, 5)
+        assert all(len(item.prompt_ids) + item.max_new_tokens <= 2048 for item in first)
+        assert all(0 <= item.arrival_s < 5 for item in first)
+    assert len({item.prompt_ids[:1024] for item in generate("shared_prefix", 1, 50, 5)}) == 4
+
+
+def test_paired_interval_brackets_a_constant_shift():
+    result = paired_interval([1.0, 2.0, 3.0], [1.5, 2.5, 3.5])
+    assert result["low"] == result["high"] == result["mean"] == 0.5
+    with pytest.raises(ValueError, match="paired"):
+        paired_interval([1.0], [])
