@@ -1,0 +1,24 @@
+services:
+  minivllm:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    init: true
+    restart: on-failure
+    stop_grace_period: 40s
+    environment:
+      MINIVLLM_API_KEY: ${MINIVLLM_API_KEY:?set MINIVLLM_API_KEY}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ../models:/app/models:ro
+      - cache:/cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+volumes:
+  cache:
