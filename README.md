@@ -108,3 +108,49 @@ The server is one process: an asyncio event loop for network traffic, and one en
 | Sampler | Greedy and nucleus sampling | `sampler.py` |
 | Mailbox | Bounded token delivery between threads | `mailbox.py` |
 | Supervisor | Liveness probes, restart and backoff | `supervisor.py` |
+
+### Request flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant E as Engine thread
+    participant G as GPU
+    C->>A: POST /v1/generate
+    A->>A: Authenticate, validate, tokenize
+    A->>E: submit
+    alt queue full
+        E-->>A: rejected
+        A-->>C: 503
+    else accepted
+        A-->>C: 200 and SSE headers
+        loop each iteration
+            E->>E: Admit, plan, allocate pages
+            E->>G: Launch one step
+            G-->>E: Completion fence and sampled IDs
+            E->>E: Commit KV length, check stop
+            E-->>A: Token event
+            A-->>C: event: token
+        end
+        E-->>A: Terminal event
+        A-->>C: event: terminal
+    end
+```
+
+## System design
+
+### Design decisions
+
+| Decision | Rationale | Trade-off |
+|---|---|---|
+| One engine thread owns all mutable state | No locks around allocation or scheduling | One step in flight at a time |
+| Reserve worst-case credits, allocate pages lazily | Admitted requests can always finish | Large output caps limit concurrency |
+| Decode first, then rotating prompt chunks | Protects streams that are already generating | Long prompts take several steps |
+| Strict FIFO admission | Predictable; large requests are not starved | Head-of-line blocking |
+| One append kernel for prefill and decode | Mixed batches need no partitioning | Forgoes a decode-specific kernel |
+| Fail-stop on uncertain device state | Never emits output from a possibly corrupt cache | In-flight requests are lost on restart |
+
+### Iteration scheduling
+
+Each iteration schedules at most `T` new tokens (`step_token_budget`) over at most `A` sequences (`max_active`):
