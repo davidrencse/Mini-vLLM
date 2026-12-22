@@ -154,3 +154,54 @@ sequenceDiagram
 ### Iteration scheduling
 
 Each iteration schedules at most `T` new tokens (`step_token_budget`) over at most `A` sequences (`max_active`):
+
+1. Apply arrivals, cancellations and deadlines.
+2. Admit waiting requests in FIFO order while a slot and enough credits are available.
+3. Give every decoding sequence one token.
+4. Fill the remaining budget with prompt chunks of at most `max_prefill_chunk`, in persistent round-robin order.
+5. Allocate pages, validate the plan, launch it and wait for its fence.
+6. Commit lengths, publish tokens and retire finished sequences.
+
+Configuration requires `T > A`, so decode traffic can never consume the whole budget and an admitted prompt always progresses within one rotation.
+
+Two alternative policies exist for ablation: `fixed` locks batch membership until the cohort finishes, and `full_prefill` runs whole prompts in separate steps.
+
+### Request states
+
+```mermaid
+stateDiagram-v2
+    [*] --> Waiting: accepted
+    Waiting --> Prefill: slot and credits reserved
+    Prefill --> Prefill: prompt chunk
+    Prefill --> Decode: first token sampled
+    Decode --> Decode: next token
+    Prefill --> Retiring: stop
+    Decode --> Retiring: stop
+    Retiring --> Terminal: pages and credits released
+    Waiting --> Terminal: cancelled or expired
+    Terminal --> [*]
+```
+
+A stop is an EOS token, the length limit, a cancellation, a deadline or an error. For a prompt of `P` tokens with `G` sampled tokens, a decoding sequence always has `P + G - 1` tokens in its cache: the newest token is sampled but not yet computed. The final token is never written to the cache.
+
+### KV memory
+
+Each layer has one preallocated key tensor and one value tensor of shape `[blocks, block_size, kv_heads, head_dim]`. A sequence's page table maps logical positions to physical blocks:
+
+```text
+page   = table[position // block_size]
+slot   = page * block_size + position % block_size
+```
+
+For the pinned checkpoint (24 layers, 2 KV heads, head dimension 64, BF16):
+
+| Quantity | Value |
+|---|---:|
+| Payload per token | 12 KiB |
+| Payload per 16-token block | 192 KiB |
+| Longest request (2,048 tokens) | 128 blocks, 24 MiB |
+| Default pool (32 longest requests) | 4,096 blocks, 768 MiB |
+
+On admission, a request reserves `ceil((P + max_new_tokens) / block_size)` **credits**. Physical **pages** are allocated only as tokens arrive. Because total credits never exceed the pool, every admitted sequence can grow to its limit, which rules out the deadlock where partially decoded sequences hold all pages and none can continue.
+
+At startup the engine measures peak transient memory on worst-case batch shapes, sizes the pool from the memory actually free, then runs those shapes again against the real pool before accepting traffic.
