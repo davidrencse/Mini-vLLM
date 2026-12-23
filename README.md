@@ -205,3 +205,54 @@ For the pinned checkpoint (24 layers, 2 KV heads, head dimension 64, BF16):
 On admission, a request reserves `ceil((P + max_new_tokens) / block_size)` **credits**. Physical **pages** are allocated only as tokens arrive. Because total credits never exceed the pool, every admitted sequence can grow to its limit, which rules out the deadlock where partially decoded sequences hold all pages and none can continue.
 
 At startup the engine measures peak transient memory on worst-case batch shapes, sizes the pool from the memory actually free, then runs those shapes again against the real pool before accepting traffic.
+
+### Prefix caching
+
+When enabled, full prompt blocks are published after prefill and reused by later requests with exactly the same leading tokens.
+
+- Lookup compares token blocks along a trie, so correctness does not depend on hashes.
+- At least one prompt token is always recomputed, because a KV cache alone cannot produce the first logits.
+- Unreferenced blocks are evicted least-recently-used first, and can always be reclaimed for new work.
+- Reuse never crosses API keys.
+
+### Guarantees
+
+| Guaranteed | Not guaranteed |
+|---|---|
+| Exactly one terminal event per accepted request | Delivery after a client disconnects |
+| No page is reused before the step using it completes | Interrupting a kernel that is already running |
+| Admitted sequences can always obtain their pages | Bounded waiting time under sustained overload |
+| Queues, mailboxes and metadata have fixed limits | Survival of in-flight requests across a restart |
+| Same seed, backend and batch shapes give the same tokens | Bitwise equality across backends or batch shapes |
+
+### Failure handling
+
+| Event | Behavior |
+|---|---|
+| Client disconnects or cancels | Request stops at the next commit boundary; pages are released after the fence |
+| Deadline passes | Same path, reported as `deadline` |
+| Client reads too slowly | Request is cancelled; other requests are unaffected |
+| Non-finite logits | Only the affected request fails |
+| GPU error or broken invariant | Epoch is marked failed, all streams end with an error and the process exits |
+| Worker hangs | Supervisor kills it, confirms exit and starts a new epoch |
+
+## Getting started
+
+### Requirements
+
+- Linux or WSL2 for the paged backend
+- An NVIDIA GPU with BF16 support and a driver compatible with CUDA 13.0
+- [uv](https://docs.astral.sh/uv/) and a C++ compiler
+
+FlashInfer compiles its kernel for this model on first use. The compiler toolchain is installed from Python wheels, so a system-wide CUDA installation is not needed.
+
+### Installation
+
+```bash
+git clone https://github.com/davidrencse/Mini-vLLM.git
+cd Mini-vLLM
+uv sync --locked --extra paged
+source .venv/bin/activate
+eval "$(bash scripts/setup_toolchain.sh)"
+python scripts/fetch_model.py
+```
