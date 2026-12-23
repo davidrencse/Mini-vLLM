@@ -256,3 +256,56 @@ source .venv/bin/activate
 eval "$(bash scripts/setup_toolchain.sh)"
 python scripts/fetch_model.py
 ```
+
+`fetch_model.py` downloads Qwen2.5-0.5B-Instruct at a pinned revision and verifies every file's SHA-256 digest.
+
+### Generate offline
+
+```bash
+minivllm generate --config configs/qwen2.5-0.5b.yaml \
+  --prompt "The capital of France is" --max-new-tokens 32
+```
+
+### Serve
+
+```bash
+minivllm serve --config configs/qwen2.5-0.5b.yaml
+
+curl -N http://127.0.0.1:8000/v1/generate \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "The capital of France is", "max_new_tokens": 32, "stream": true}'
+```
+
+Use `minivllm supervise` in place of `serve` for automatic restarts.
+
+## Configuration
+
+Settings live in one validated YAML file. Any value can be overridden with `--set section.key=value`. Unknown keys are rejected.
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `engine.max_context` | 2048 | Prompt plus output limit |
+| `engine.max_output` | 256 | Largest accepted `max_new_tokens` |
+| `engine.block_size` | 16 | Tokens per KV block |
+| `engine.step_token_budget` | 256 | New tokens processed per iteration |
+| `engine.max_active` | 32 | Concurrent admitted sequences |
+| `engine.max_prefill_chunk` | 128 | Prompt tokens per sequence per iteration |
+| `engine.policy` | `chunked` | `chunked`, `full_prefill` or `fixed` |
+| `engine.backend` | `paged` | `paged` or `reference` |
+| `engine.num_blocks` | auto | KV pool size |
+| `engine.prefix_cache` | `false` | Reuse full prompt blocks |
+| `engine.max_waiting` | 256 | Queue length before requests are rejected |
+| `server.default_timeout_s` | 60 | Deadline when the request sets none |
+
+The backend is never changed silently: if the paged kernel is unavailable, startup fails.
+
+## HTTP API
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/generate` | Generate, streaming or unary |
+| `GET /healthz` | Liveness, epoch and engine state |
+| `GET /readyz` | Readiness for traffic |
+| `GET /metrics` | Prometheus metrics |
+
+### Request
