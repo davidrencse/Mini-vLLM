@@ -309,3 +309,56 @@ The backend is never changed silently: if the paged kernel is unavailable, start
 | `GET /metrics` | Prometheus metrics |
 
 ### Request
+
+| Field | Type | Notes |
+|---|---|---|
+| `prompt` or `input_ids` | string or integer list | Exactly one is required |
+| `max_new_tokens` | integer | Defaults to 64, or `max_output` if that is lower |
+| `stream` | boolean | Defaults to `false` |
+| `temperature` | number | `0` selects greedy decoding |
+| `top_p` | number | Requires a positive temperature |
+| `seed` | integer | Per-request random stream |
+| `ignore_eos` | boolean | Intended for benchmarks |
+| `timeout_s` | number | Relative deadline |
+
+### Stream
+
+```text
+event: token
+data: {"index":0,"token_id":12095}
+
+event: terminal
+data: {"request_id":"...","reason":"completed_length","error_code":null,"text":" Paris","usage":{...}}
+```
+
+Each sampled token produces exactly one `token` event, including EOS. Decoded text is sent only in the terminal event, because single tokens are not always valid Unicode.
+
+### Errors
+
+| Status | Cause |
+|---:|---|
+| 400 | Invalid field, token ID or context length |
+| 401 | Missing or invalid API key |
+| 408, 413 | Body too slow or too large |
+| 429 | Per-key concurrency quota reached |
+| 503 | Queue full, engine unavailable or request cancelled |
+| 504 | Deadline reached before a unary response completed |
+
+## Infrastructure and operations
+
+### Deployment
+
+```mermaid
+flowchart LR
+    U[Clients] --> I[TLS ingress]
+    subgraph host [GPU host]
+        subgraph container [Container]
+            S[Supervisor] -->|spawn, probe, restart| W[Worker: API and engine]
+        end
+        W --> G[Dedicated GPU]
+        W --> D[(Model weights, read-only)]
+        W --> K[(Compiled kernel cache)]
+    end
+    I --> W
+    P[Prometheus] -->|scrape /metrics| W
+```
