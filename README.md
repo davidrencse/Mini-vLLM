@@ -362,3 +362,52 @@ flowchart LR
     I --> W
     P[Prometheus] -->|scrape /metrics| W
 ```
+
+`deploy/` contains a non-root image and a Compose service. Fetch the model first, then:
+
+```bash
+MINIVLLM_API_KEY=change-me docker compose -f deploy/compose.yaml up --build
+```
+
+The container definition has not yet been exercised on a Docker host; the native installation is the tested path.
+
+### Key metrics
+
+| Metric | Use |
+|---|---|
+| `minivllm_ttft_seconds`, `minivllm_inter_token_seconds` | User-visible latency |
+| `minivllm_queue_seconds`, `minivllm_waiting_requests` | Saturation |
+| `minivllm_blocks{state}` | Free, live, idle and reserved KV blocks |
+| `minivllm_tail_slots` | Internal fragmentation |
+| `minivllm_step_decode_rows`, `minivllm_step_prefill_rows` | Batch composition |
+| `minivllm_requests_finished_total{outcome}` | Completion and failure mix |
+| `minivllm_prompt_tokens_reused_total` | Prefix-cache benefit |
+
+Labels never contain request IDs or tenant names, and prompt content is never logged.
+
+### Shutdown
+
+On `SIGTERM` the server stops accepting connections, lets running requests finish within `server.drain_timeout_s`, cancels the rest and exits.
+
+## Security
+
+- Binds to loopback by default; any other address requires API keys.
+- Keys are read from environment variables and compared in constant time.
+- Request bodies, tokenizer work, queues and open connections are all bounded.
+- Weights load only from `safetensors`, after checksum verification. No remote code is executed.
+- TLS is expected to terminate at a trusted ingress.
+
+Prefix caching is isolated by API key, but this is not a defense against every timing side channel on a shared GPU.
+
+## Verification
+
+Correctness is established before performance is discussed.
+
+| Layer | Method |
+|---|---|
+| Model | Logits at every position compared with Hugging Face, across prompt lengths and chunk sizes |
+| Attention | Both backends compared with an independent dense oracle, using permuted pages and poisoned unused slots |
+| Allocator and scheduler | Property-based random traffic with invariants checked after every step |
+| Server | Real sockets: disconnects, slow readers, overload, deadlines, quotas and engine failure |
+| Recovery | Crashed and hung workers, tested with stand-ins and, manually, with the real server |
+| Memory | Sustained load on the real model with allocation required to stay flat |
