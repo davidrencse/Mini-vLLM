@@ -411,3 +411,56 @@ Correctness is established before performance is discussed.
 | Server | Real sockets: disconnects, slow readers, overload, deadlines, quotas and engine failure |
 | Recovery | Crashed and hung workers, tested with stand-ins and, manually, with the real server |
 | Memory | Sustained load on the real model with allocation required to stay flat |
+
+Results on the pinned checkpoint:
+
+- **FP32:** agrees with Hugging Face within 0.001 on every logit tested.
+- **BF16:** deviates no more than Hugging Face's own SDPA and eager implementations deviate from each other. Tolerances were calibrated from that comparison and then frozen.
+- **Greedy decoding:** matches the reference, except where BF16 rounding decides between near-tied tokens.
+
+## Performance
+
+Measured on an NVIDIA GeForce RTX 3060 (8 GB) under WSL2, with Qwen2.5-0.5B-Instruct in BF16.
+
+### Decode step time
+
+Median duration of a decode-only iteration:
+
+| Batch | Paged | Gather reference |
+|---|---:|---:|
+| 1 sequence, 64-token prompt | 11.2 ms | 14.2 ms |
+| 32 sequences, 64-token prompts | 13.1 ms | 15.7 ms |
+| 32 sequences, 1,536-token prompts | **13.2 ms** | 57.5 ms |
+
+Paged step time barely changes with history length, while the gather backend slows down as it copies longer histories. For this small model most of a paged step is host time spent launching kernels, not GPU computation.
+
+Reproduce with `python scripts/profile_engine.py --config configs/qwen2.5-0.5b.yaml`.
+
+### Serving evaluation
+
+The load evaluation, covering batching and prefill policies, both attention backends and vLLM, is in progress. Results will be added when it completes.
+
+### Methodology
+
+- **Open-loop arrivals:** the request schedule does not slow down when the server does.
+- **Goodput:** the rate of requests meeting TTFT, TPOT and end-to-end limits together. Failures and rejections count against it.
+- **Frozen objectives:** limits were chosen on a validation seed, and results come from held-out seeds.
+- **Paired design:** every variant receives identical requests; variant order is randomized and each run uses a fresh server.
+- **Validity rule:** runs whose load generator falls behind schedule are discarded.
+
+```bash
+python -m benchmarks.run --experiment configs/experiments/evaluation.yaml \
+  --model-path models/qwen2.5-0.5b-instruct --vllm /path/to/vllm --output results/evaluation
+python -m benchmarks.report results/evaluation
+```
+
+## Development
+
+```bash
+uv sync --locked
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest tests/unit tests/properties tests/integration
+MINIVLLM_MODEL=models/qwen2.5-0.5b-instruct uv run --extra paged pytest tests/gpu
+```
+
+CI runs linting, strict type checks and the CPU suites. The GPU suite needs the checkpoint and a CUDA device.
