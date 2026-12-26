@@ -464,3 +464,54 @@ MINIVLLM_MODEL=models/qwen2.5-0.5b-instruct uv run --extra paged pytest tests/gp
 ```
 
 CI runs linting, strict type checks and the CPU suites. The GPU suite needs the checkpoint and a CUDA device.
+
+### Repository layout
+
+```text
+src/minivllm/     engine, scheduler, cache, model, attention and server
+tests/            unit, property, integration and GPU suites
+benchmarks/       workloads, open-loop client, baselines and analysis
+configs/          service configuration, model manifest and experiments
+scripts/          model download, toolchain setup and profiling
+deploy/           container image and Compose service
+```
+
+## Limitations
+
+- One GPU, one process and one supported architecture (Qwen2).
+- Evaluated on one small checkpoint and one consumer GPU; conclusions may not transfer to larger models.
+- Worst-case credits limit concurrency when output caps are much larger than actual outputs.
+- No quantization, speculative decoding, beam search, LoRA, multimodal input or KV swapping.
+- The HTTP API is native and does not claim OpenAI compatibility.
+- Restarting a worker loses its in-flight requests.
+
+Possible extensions are incremental credits with recompute-based preemption, and an adapter for [LLM Inference Scheduler](https://github.com/davidrencse/LLM-Inference-Scheduler), a companion project that routes requests between replicas.
+
+## Research foundation
+
+| Work | Idea used here | Difference |
+|---|---|---|
+| Orca [1] | Iteration-level scheduling | Single GPU, no distributed execution |
+| PagedAttention / vLLM [2] | Fixed-size, non-contiguous KV blocks | Conservative credits instead of preemption |
+| Sarathi-Serve [3] | Chunked prefill mixed with decoding | Simple token budget with rotating prompts |
+| FlashInfer [4] | Page-table-aware attention kernels | Used as a library; allocation is our own |
+| FlashAttention [5] | IO-aware exact attention | Used through FlashInfer |
+| DistServe [6] | Goodput under joint TTFT and TPOT objectives | Metric only; no disaggregation |
+| GQA [7] | Fewer KV heads than query heads | Required by the model's cache layout |
+| RoPE [8] | Rotary position embedding | Keys are cached after rotation |
+
+### References
+
+1. G.-I. Yu et al. **Orca: A Distributed Serving System for Transformer-Based Generative Models.** OSDI 2022. [USENIX](https://www.usenix.org/conference/osdi22/presentation/yu)
+2. W. Kwon et al. **Efficient Memory Management for Large Language Model Serving with PagedAttention.** SOSP 2023. [arXiv:2309.06180](https://arxiv.org/abs/2309.06180)
+3. A. Agrawal et al. **Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve.** OSDI 2024. [arXiv:2403.02310](https://arxiv.org/abs/2403.02310)
+4. Z. Ye et al. **FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving.** 2025. [arXiv:2501.01005](https://arxiv.org/abs/2501.01005)
+5. T. Dao et al. **FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness.** NeurIPS 2022. [arXiv:2205.14135](https://arxiv.org/abs/2205.14135)
+6. Y. Zhong et al. **DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving.** OSDI 2024. [USENIX](https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin)
+7. J. Ainslie et al. **GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints.** 2023. [arXiv:2305.13245](https://arxiv.org/abs/2305.13245)
+8. J. Su et al. **RoFormer: Enhanced Transformer with Rotary Position Embedding.** 2021. [arXiv:2104.09864](https://arxiv.org/abs/2104.09864)
+9. Qwen Team. **Qwen2.5 Technical Report.** 2024. [arXiv:2412.15115](https://arxiv.org/abs/2412.15115)
+
+## License
+
+Released under the [MIT License](LICENSE). Model weights are not distributed with this repository; Qwen2.5-0.5B-Instruct is licensed separately under Apache 2.0.
