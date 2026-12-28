@@ -8,6 +8,9 @@ from torch import Tensor
 
 from minivllm.types import NONFINITE_TOKEN, SamplingParams
 
+CANDIDATES = 1024
+COVERAGE_MARGIN = 1e-4  # absorbs float32 rounding in the coverage sum
+
 
 def uniform(seed: int, output_index: int) -> float:
     digest = hashlib.blake2b(
@@ -25,8 +28,32 @@ def greedy(logits: Tensor) -> Tensor:
 
 
 def nucleus(logits: Tensor, temperature: Tensor, top_p: Tensor, draws: Tensor) -> Tensor:
-    scaled = logits.float() / temperature.unsqueeze(-1)
-    probabilities, order = torch.sort(scaled.softmax(-1), dim=-1, descending=True, stable=True)
+    """Sample from the smallest set of most likely tokens whose mass reaches `top_p`, ties by lowest id.
+
+    Sorting the vocabulary dominates sampling, so rows whose nucleus provably lies within the CANDIDATES most
+    likely tokens sort only those. The rest, such as every row with top_p = 1, sort everything.
+    """
+    probabilities = (logits.float() / temperature.unsqueeze(-1)).softmax(-1)
+    if logits.shape[-1] <= CANDIDATES:
+        return _draw(*_descending(probabilities), top_p, draws)
+    ids = probabilities.topk(CANDIDATES, dim=-1, sorted=False).indices.sort(-1).values
+    kept, order = _descending(probabilities.gather(-1, ids))
+    # Tokens tied with the last candidate may be missing, so only strictly likelier ones count as covered.
+    covered = (kept * (kept > kept[..., -1:])).sum(-1)
+    tokens = _draw(kept, ids.gather(-1, order), top_p, draws)
+    short = (covered < top_p + COVERAGE_MARGIN).nonzero().squeeze(-1)
+    if len(short):
+        full = _draw(*_descending(probabilities[short]), top_p[short], draws[short])
+        tokens = tokens.index_copy(0, short, full)
+    return tokens
+
+
+def _descending(probabilities: Tensor) -> tuple[Tensor, Tensor]:
+    ordered, order = torch.sort(probabilities, dim=-1, descending=True, stable=True)
+    return ordered, order
+
+
+def _draw(probabilities: Tensor, ids: Tensor, top_p: Tensor, draws: Tensor) -> Tensor:
     preceding = probabilities.cumsum(-1) - probabilities
     keep = preceding < top_p.unsqueeze(-1)
     keep[..., 0] = True
@@ -34,7 +61,7 @@ def nucleus(logits: Tensor, temperature: Tensor, top_p: Tensor, draws: Tensor) -
     targets = draws.unsqueeze(-1) * cumulative[..., -1:]
     picked = (cumulative <= targets).sum(-1, keepdim=True)
     picked = torch.minimum(picked, keep.sum(-1, keepdim=True) - 1)
-    return order.gather(-1, picked).squeeze(-1)
+    return ids.gather(-1, picked).squeeze(-1)
 
 
 def sample(

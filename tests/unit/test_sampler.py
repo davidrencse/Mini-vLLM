@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from minivllm.sampler import greedy, nucleus, sample, uniform
+from minivllm.sampler import _descending, _draw, greedy, nucleus, sample, uniform
 from minivllm.types import NONFINITE_TOKEN, SamplingParams
 
 
@@ -45,6 +45,26 @@ def test_sampling_is_independent_of_batch_composition():
     together = sample(logits, params, [4, 5, 6]).tolist()
     alone = [int(sample(logits[i : i + 1], [params[i]], [4 + i])) for i in range(3)]
     assert together == alone
+
+
+@pytest.mark.parametrize("scale", [0.0, 0.5, 2.0, 6.0])
+@pytest.mark.parametrize("top_p", [1e-6, 0.5, 0.9, 1.0])
+def test_candidate_shortcut_matches_the_full_sort(scale, top_p):
+    generator = torch.Generator().manual_seed(int(scale * 10))
+    # Rounding creates many exact ties, as bfloat16 logits do.
+    logits = (torch.randn(64, 5000, generator=generator) * scale * 4).round() / 4
+    temperature, limit = torch.full((64,), 0.8), torch.full((64,), top_p)
+    draws = torch.rand(64, generator=generator)
+    probabilities = (logits / 0.8).softmax(-1)
+    expected = _draw(*_descending(probabilities), limit, draws)
+    assert torch.equal(nucleus(logits, temperature, limit, draws), expected)
+
+
+def test_negative_infinity_is_flagged_for_stochastic_rows():
+    logits = torch.tensor([[0.0, float("-inf")], [0.0, 1.0]])
+    tokens = sample(logits, [SamplingParams(1.0, 0.9, 1)] * 2, [0, 0]).tolist()
+    assert tokens[0] == NONFINITE_TOKEN
+    assert tokens[1] in (0, 1)
 
 
 def test_nonfinite_rows_are_flagged_without_affecting_others():
