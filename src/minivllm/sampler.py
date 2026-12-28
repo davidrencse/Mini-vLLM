@@ -17,9 +17,11 @@ def uniform(seed: int, output_index: int) -> float:
 
 
 def greedy(logits: Tensor) -> Tensor:
-    ids = torch.arange(logits.shape[-1], device=logits.device)
-    tied = logits == logits.amax(-1, keepdim=True)
-    return torch.where(tied, ids, logits.shape[-1]).amin(-1)
+    """Lowest-index argmax per row, or NONFINITE_TOKEN if the row holds any NaN or infinity."""
+    highest, tokens = logits.max(-1)
+    # max propagates NaN and exposes +inf; amin exposes -inf. Two reductions, no vocabulary-sized temporaries.
+    finite = torch.isfinite(highest) & torch.isfinite(logits.amin(-1))
+    return torch.where(finite, tokens, NONFINITE_TOKEN)
 
 
 def nucleus(logits: Tensor, temperature: Tensor, top_p: Tensor, draws: Tensor) -> Tensor:
@@ -43,10 +45,11 @@ def sample(logits: Tensor, params: Sequence[SamplingParams], output_indices: Seq
         rows = torch.tensor(stochastic, device=device)
         chosen = [params[index] for index in stochastic]
         draws = [uniform(params[index].seed, output_indices[index]) for index in stochastic]
-        tokens[rows] = nucleus(
+        drawn = nucleus(
             logits[rows],
             torch.tensor([item.temperature for item in chosen], dtype=torch.float32, device=device),
             torch.tensor([item.top_p for item in chosen], dtype=torch.float32, device=device),
             torch.tensor(draws, dtype=torch.float32, device=device),
         )
-    return torch.where(torch.isfinite(logits).all(-1), tokens, NONFINITE_TOKEN)
+        tokens[rows] = torch.where(tokens[rows] == NONFINITE_TOKEN, NONFINITE_TOKEN, drawn)
+    return tokens
