@@ -70,7 +70,11 @@ class ModelRunner:
         input_ids, positions, slots, _ = self._transfer(batch)
         self.backend.prepare(batch, slots)
         hidden = self.model.hidden_states(input_ids, positions, self.backend.attend, self.backend.gate)
-        return self.model.logits(hidden)
+        logits = self.model.logits(hidden)
+        if self._cuda:
+            # Page metadata is staged in one pinned buffer, so a step must finish before the next is prepared.
+            torch.cuda.synchronize(self.store.device)
+        return logits
 
     def _transfer(self, batch: PackedBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         parts = (batch.input_ids, batch.positions, batch.slots, batch.sample_index)
