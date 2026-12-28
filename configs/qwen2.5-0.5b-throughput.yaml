@@ -1,0 +1,21 @@
+model:
+  path: ../models/qwen2.5-0.5b-instruct
+  manifest: models/qwen2.5-0.5b-instruct.json
+  name: qwen2.5-0.5b-instruct
+  dtype: bfloat16
+  device: cuda:0
+engine:
+  max_context: 2048
+  max_output: 256
+  block_size: 16
+  step_token_budget: 2048
+  max_active: 256
+  max_prefill_chunk: 512
+  policy: chunked
+  backend: paged
+  prefix_cache: false
+server:
+  host: 127.0.0.1
+  port: 8000
+supervisor:
+  startup_timeout_s: 300

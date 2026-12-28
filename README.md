@@ -293,6 +293,7 @@ Settings live in one validated YAML file. Any value can be overridden with `--se
 | `engine.policy` | `chunked` | `chunked`, `full_prefill` or `fixed` |
 | `engine.backend` | `paged` | `paged` or `reference` |
 | `engine.num_blocks` | auto | KV pool size |
+| `engine.decode_graphs` | `true` | Replay decode-only steps as CUDA graphs (paged backend) |
 | `engine.prefix_cache` | `false` | Reuse full prompt blocks |
 | `engine.max_waiting` | 256 | Queue length before requests are rejected |
 | `server.default_timeout_s` | 60 | Deadline when the request sets none |
@@ -428,13 +429,34 @@ Median duration of a decode-only iteration:
 
 | Batch | Paged | Gather reference |
 |---|---:|---:|
-| 1 sequence, 64-token prompt | 11.2 ms | 14.2 ms |
-| 32 sequences, 64-token prompts | 13.1 ms | 15.7 ms |
-| 32 sequences, 1,536-token prompts | **13.2 ms** | 57.5 ms |
+| 1 sequence, 64-token prompt | 5.4 ms | 15.2 ms |
+| 32 sequences, 64-token prompts | 7.0 ms | 15.9 ms |
+| 32 sequences, 1,536-token prompts | **9.8 ms** | 56.4 ms |
 
-Paged step time barely changes with history length, while the gather backend slows down as it copies longer histories. For this small model most of a paged step is host time spent launching kernels, not GPU computation.
+Paged step time grows modestly with history length, while the gather backend slows down sharply as it copies longer histories. Paged decode steps replay recorded CUDA graphs (`engine.decode_graphs`), so most of a step is GPU computation; the gather backend still launches every kernel from Python.
 
 Reproduce with `python scripts/profile_engine.py --config configs/qwen2.5-0.5b.yaml`.
+
+### Optimization results
+
+Best of two interleaved rounds per version, random prompts, 128 output tokens for the first three rows and 64 for the last:
+
+| Workload | Before | After | Speedup |
+|---|---:|---:|---:|
+| 1 sequence | 88 tok/s | 179 tok/s | 2.0x |
+| 32 short prompts, default limits | 2,262 tok/s | 3,956 tok/s | 1.7x |
+| 256 short prompts, throughput limits | 8,064 tok/s | 11,078 tok/s | 1.4x |
+| 256 mixed prompts, throughput limits | 2,563 tok/s | 2,925 tok/s | 1.1x |
+
+`configs/qwen2.5-0.5b-throughput.yaml` admits 256 sequences with a 2,048-token step budget. It raises throughput and shortens queueing, but lengthens the pauses that arriving prompts cause in running streams. Through the HTTP server, with the mixed workload at 32 requests/s and one 8-second window on a validation seed:
+
+| Version and limits | Median TTFT | Median TPOT | p99 token gap | Output |
+|---|---:|---:|---:|---:|
+| Before, default | 1,083 ms | 17.9 ms | 25 ms | 1,482 tok/s |
+| After, default | 537 ms | 15.2 ms | 22 ms | 1,769 tok/s |
+| After, throughput | 79 ms | 24.3 ms | 92 ms | 1,999 tok/s |
+
+Reproduce the offline numbers with `python -m scripts.bench_engine --config configs/qwen2.5-0.5b.yaml`.
 
 ### Serving evaluation
 
