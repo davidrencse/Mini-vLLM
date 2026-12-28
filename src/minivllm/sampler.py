@@ -37,8 +37,14 @@ def nucleus(logits: Tensor, temperature: Tensor, top_p: Tensor, draws: Tensor) -
     return order.gather(-1, picked).squeeze(-1)
 
 
-def sample(logits: Tensor, params: Sequence[SamplingParams], output_indices: Sequence[int]) -> Tensor:
-    tokens = greedy(logits)
+def sample(
+    logits: Tensor,
+    params: Sequence[SamplingParams],
+    output_indices: Sequence[int],
+    argmax: Tensor | None = None,
+) -> Tensor:
+    """Sample one token per row; `argmax` is greedy(logits) if the caller already has it."""
+    tokens = greedy(logits) if argmax is None else argmax
     stochastic = [index for index, item in enumerate(params) if not item.greedy]
     if stochastic:
         device = logits.device
@@ -51,5 +57,6 @@ def sample(logits: Tensor, params: Sequence[SamplingParams], output_indices: Seq
             torch.tensor([item.top_p for item in chosen], dtype=torch.float32, device=device),
             torch.tensor(draws, dtype=torch.float32, device=device),
         )
-        tokens[rows] = torch.where(tokens[rows] == NONFINITE_TOKEN, NONFINITE_TOKEN, drawn)
+        flagged = tokens[rows] == NONFINITE_TOKEN
+        tokens = tokens.index_copy(0, rows, torch.where(flagged, NONFINITE_TOKEN, drawn))
     return tokens

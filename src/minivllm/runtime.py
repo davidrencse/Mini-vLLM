@@ -99,15 +99,31 @@ def warm_up(runner: ModelRunner, config: EngineConfig) -> None:
         runner.execute(plan)
 
 
+def record_graphs(runner: ModelRunner, config: EngineConfig) -> int:
+    """Record decode graphs where supported and return the device memory they hold."""
+    paged, store = runner.backend, runner.store
+    if not config.decode_graphs or not isinstance(paged, PagedAttention):
+        return 0
+    before = torch.cuda.memory_reserved(store.device)
+
+    def backend(rows: int) -> AttentionBackend:
+        return PagedAttention(store, paged.workspace, rows, rows * config.max_blocks_per_request)
+
+    runner.record_decode(backend, config.max_active)
+    return torch.cuda.memory_reserved(store.device) - before
+
+
 def _measure_transient(model: Qwen2Model, config: EngineConfig) -> int:
     device = model.device
     store = KVStore(model.geometry, PROBE_BLOCKS, config.block_size, model.dtype, device)
     runner = ModelRunner(model, store, make_backend(config.backend, store))
     warm_up(runner, config)
+    torch.cuda.empty_cache()
+    recorded = record_graphs(runner, config)
     baseline = torch.cuda.memory_allocated(device)
     torch.cuda.reset_peak_memory_stats(device)
     warm_up(runner, config)
-    return torch.cuda.max_memory_allocated(device) - baseline
+    return torch.cuda.max_memory_allocated(device) - baseline + recorded
 
 
 def size_pool(model: Qwen2Model, config: EngineConfig) -> tuple[int, int]:
@@ -133,6 +149,8 @@ def size_pool(model: Qwen2Model, config: EngineConfig) -> tuple[int, int]:
 def build_runner(model: Qwen2Model, config: EngineConfig, num_blocks: int) -> ModelRunner:
     store = KVStore(model.geometry, num_blocks, config.block_size, model.dtype, model.device)
     runner = ModelRunner(model, store, make_backend(config.backend, store))
+    warm_up(runner, config)
+    record_graphs(runner, config)
     warm_up(runner, config)
     return runner
 

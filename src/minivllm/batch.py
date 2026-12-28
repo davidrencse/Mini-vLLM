@@ -104,3 +104,30 @@ def pack(plan: StepPlan, block_size: int) -> PackedBatch:
         page_indices=page_indices,
         last_page_len=(lengths - 1) % block_size + 1,
     )
+
+
+def pad_decode(batch: PackedBatch | None, rows: int, block_size: int, scratch_block: int) -> PackedBatch:
+    """Extend a batch of single-token rows to `rows`; each added row is one token living in the scratch block."""
+    count = 0 if batch is None else len(batch.input_ids)
+    extra = rows - count
+    if extra < 0 or (batch is not None and len(batch.last_page_len) != count):
+        raise InvariantViolation("only single-token rows that fit can be padded")
+    if batch is None:
+        empty_ids, empty_meta = np.zeros(0, np.int64), np.zeros(0, np.int32)
+        start = np.zeros(1, np.int32)
+        batch = PackedBatch(empty_ids, empty_ids, empty_ids, empty_ids, start, start, empty_meta, empty_meta)
+    if not extra:
+        return batch
+    zeros = np.zeros(extra, np.int64)
+    ones = np.ones(extra, np.int32)
+    steps = np.arange(1, extra + 1, dtype=np.int32)
+    return PackedBatch(
+        input_ids=np.concatenate((batch.input_ids, zeros)),
+        positions=np.concatenate((batch.positions, zeros)),
+        slots=np.concatenate((batch.slots, zeros + scratch_block * block_size)),
+        sample_index=batch.sample_index,
+        query_indptr=np.concatenate((batch.query_indptr, batch.query_indptr[-1] + steps)),
+        page_indptr=np.concatenate((batch.page_indptr, batch.page_indptr[-1] + steps)),
+        page_indices=np.concatenate((batch.page_indices, ones * scratch_block)),
+        last_page_len=np.concatenate((batch.last_page_len, ones)),
+    )

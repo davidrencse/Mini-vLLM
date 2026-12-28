@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Protocol
 
 import numpy as np
@@ -9,6 +10,7 @@ from torch import Tensor
 
 from minivllm.attention.base import AttentionBackend, KVStore
 from minivllm.batch import PackedBatch, pack
+from minivllm.model.graph import DecodeGraphs
 from minivllm.model.qwen2 import Qwen2Model
 from minivllm.sampler import sample
 from minivllm.types import StepPlan, StepResult
@@ -27,10 +29,16 @@ class ModelRunner:
         self.store = store
         self.backend = backend
         self._cuda = store.device.type == "cuda"
+        self._graphs: DecodeGraphs | None = None
 
     @property
     def backend_name(self) -> str:
         return self.backend.name
+
+    @torch.inference_mode()
+    def record_decode(self, make_backend: Callable[[int], AttentionBackend], max_rows: int) -> None:
+        """Record decode-only steps of up to `max_rows` rows; other steps keep running eagerly."""
+        self._graphs = DecodeGraphs(self.model, self.store, make_backend, max_rows)
 
     @torch.inference_mode()
     def execute(self, plan: StepPlan) -> StepResult:
@@ -38,14 +46,21 @@ class ModelRunner:
         batch = pack(plan, self.store.block_size)
         built = time.perf_counter()
         begin = self._mark()
-        input_ids, positions, slots, sample_index = self._transfer(batch)
-        self.backend.prepare(batch, slots)
-        hidden = self.model.hidden_states(input_ids, positions, self.backend.attend, self.backend.gate)
         sampled = [row for row in plan.rows if row.should_sample]
         tokens: Tensor | None = None
+        single = plan.total_q == len(plan.rows) == len(sampled)
+        replayed = self._graphs.replay(batch) if self._graphs is not None and single else None
+        argmax: Tensor | None = None
+        if replayed is not None:
+            logits, argmax = replayed
+        else:
+            input_ids, positions, slots, sample_index = self._transfer(batch)
+            self.backend.prepare(batch, slots)
+            hidden = self.model.hidden_states(input_ids, positions, self.backend.attend, self.backend.gate)
+            if sampled:
+                logits = self.model.logits(hidden[sample_index])
         if sampled:
-            logits = self.model.logits(hidden[sample_index])
-            chosen = sample(logits, [r.sampling for r in sampled], [r.output_index for r in sampled])
+            chosen = sample(logits, [r.sampling for r in sampled], [r.output_index for r in sampled], argmax)
             tokens = chosen.to("cpu", non_blocking=self._cuda)
         end = self._mark()
         launched = time.perf_counter()

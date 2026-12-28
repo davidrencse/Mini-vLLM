@@ -23,7 +23,9 @@ class KVStore:
         self.block_size = block_size
         self.dtype = dtype
         self.device = device
-        shape = (geometry.num_layers, num_blocks, block_size, geometry.num_kv_heads, geometry.head_dim)
+        # One extra block, unknown to the allocator, absorbs the writes of padding rows.
+        self.scratch_block = num_blocks
+        shape = (geometry.num_layers, num_blocks + 1, block_size, geometry.num_kv_heads, geometry.head_dim)
         keys = torch.zeros(shape, dtype=dtype, device=device)
         values = torch.zeros(shape, dtype=dtype, device=device)
         self.keys = keys.unbind(0)

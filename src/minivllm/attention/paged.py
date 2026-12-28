@@ -16,7 +16,10 @@ WORKSPACE_BYTES = 128 << 20
 class PagedAttention:
     name = "paged"
 
-    def __init__(self, store: KVStore) -> None:
+    def __init__(
+        self, store: KVStore, workspace: Tensor | None = None, fixed_rows: int = 0, max_pages: int = 0
+    ) -> None:
+        """With `fixed_rows`, plan into fixed device buffers so that attention can be recorded in a CUDA graph."""
         if store.device.type != "cuda":
             raise CapabilityError("the paged backend requires a CUDA device")
         if store.dtype not in (torch.bfloat16, torch.float16):
@@ -28,8 +31,25 @@ class PagedAttention:
         self._store = store
         self._silu_and_mul: Any = flashinfer.silu_and_mul
         self._slots: Tensor | None = None
-        workspace = torch.empty(WORKSPACE_BYTES, dtype=torch.uint8, device=store.device)
-        self._kernel: Any = flashinfer.BatchPrefillWithPagedKVCacheWrapper(workspace, kv_layout="NHD")
+        if workspace is None:
+            workspace = torch.empty(WORKSPACE_BYTES, dtype=torch.uint8, device=store.device)
+        self.workspace = workspace
+
+        def buffer(length: int) -> Tensor:
+            return torch.zeros(length, dtype=torch.int32, device=store.device)
+
+        recording = (
+            {
+                "use_cuda_graph": True,
+                "qo_indptr_buf": buffer(fixed_rows + 1),
+                "paged_kv_indptr_buf": buffer(fixed_rows + 1),
+                "paged_kv_indices_buf": buffer(max_pages),
+                "paged_kv_last_page_len_buf": buffer(fixed_rows),
+            }
+            if fixed_rows
+            else {}
+        )
+        self._kernel: Any = flashinfer.BatchPrefillWithPagedKVCacheWrapper(workspace, kv_layout="NHD", **recording)
 
     def prepare(self, batch: PackedBatch, slots: Tensor) -> None:
         geometry = self._store.geometry

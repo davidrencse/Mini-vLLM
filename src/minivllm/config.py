@@ -137,6 +137,7 @@ class EngineConfig(_Strict):
     backend: BackendName = BackendName.PAGED
     num_blocks: int | None = Field(default=None, ge=1)
     memory_margin_bytes: int = Field(default=512 << 20, ge=0)
+    decode_graphs: bool = True
     prefix_cache: bool = False
     prefix_cache_max_nodes: int = Field(default=65536, ge=1)
     max_waiting: int = Field(default=256, ge=1)
