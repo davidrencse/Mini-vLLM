@@ -40,7 +40,7 @@ class ModelRunner:
         begin = self._mark()
         input_ids, positions, slots, sample_index = self._transfer(batch)
         self.backend.prepare(batch, slots)
-        hidden = self.model.hidden_states(input_ids, positions, self.backend.attend)
+        hidden = self.model.hidden_states(input_ids, positions, self.backend.attend, self.backend.gate)
         sampled = [row for row in plan.rows if row.should_sample]
         tokens: Tensor | None = None
         if sampled:
@@ -69,7 +69,8 @@ class ModelRunner:
         batch = pack(plan, self.store.block_size)
         input_ids, positions, slots, _ = self._transfer(batch)
         self.backend.prepare(batch, slots)
-        return self.model.logits(self.model.hidden_states(input_ids, positions, self.backend.attend))
+        hidden = self.model.hidden_states(input_ids, positions, self.backend.attend, self.backend.gate)
+        return self.model.logits(hidden)
 
     def _transfer(self, batch: PackedBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         parts = (batch.input_ids, batch.positions, batch.slots, batch.sample_index)

@@ -37,6 +37,15 @@ class Attend(Protocol):
     def __call__(self, layer: int, query: Tensor, key: Tensor, value: Tensor) -> Tensor: ...
 
 
+class Gate(Protocol):
+    def __call__(self, gate_up: Tensor) -> Tensor: ...
+
+
+def gated_silu(gate_up: Tensor) -> Tensor:
+    gate, up = gate_up.chunk(2, dim=-1)
+    return F.silu(gate) * up
+
+
 @dataclass(frozen=True, slots=True)
 class DecoderLayer:
     input_norm: Tensor
@@ -128,7 +137,9 @@ class Qwen2Model:
         self.layers = tuple(self._build_layer(index, place) for index in range(geometry.num_layers))
         self._cos, self._sin = self._rotary_table(max_context)
 
-    def hidden_states(self, input_ids: Tensor, positions: Tensor, attend: Attend) -> Tensor:
+    def hidden_states(
+        self, input_ids: Tensor, positions: Tensor, attend: Attend, gate: Gate = gated_silu
+    ) -> Tensor:
         geometry = self.geometry
         heads, kv_heads, dim = geometry.num_heads, geometry.num_kv_heads, geometry.head_dim
         count = input_ids.shape[0]
@@ -142,8 +153,8 @@ class Qwen2Model:
                 index, rotated[:, :heads].contiguous(), rotated[:, heads:], projected[:, heads + kv_heads :]
             )
             hidden = hidden + F.linear(attended.reshape(count, heads * dim), layer.output_weight)
-            gate, up = F.linear(self._norm(hidden, layer.attention_norm), layer.gate_up_weight).chunk(2, dim=-1)
-            hidden = hidden + F.linear(F.silu(gate) * up, layer.down_weight)
+            gate_up = F.linear(self._norm(hidden, layer.attention_norm), layer.gate_up_weight)
+            hidden = hidden + F.linear(gate(gate_up), layer.down_weight)
         return self._norm(hidden, self.final_norm)
 
     def logits(self, hidden: Tensor) -> Tensor:

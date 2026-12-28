@@ -9,6 +9,7 @@ from torch import Tensor
 
 from minivllm.attention.base import KVStore
 from minivllm.batch import PackedBatch
+from minivllm.model.qwen2 import gated_silu
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,9 @@ class ReferenceAttention:
         if singles:
             self._groups.append(self._group(batch, 0, singles))
         self._groups.extend(self._group(batch, row, row + 1) for row in range(singles, len(counts)))
+
+    def gate(self, gate_up: Tensor) -> Tensor:
+        return gated_silu(gate_up)
 
     def attend(self, layer: int, query: Tensor, key: Tensor, value: Tensor) -> Tensor:
         store = self._store

@@ -26,6 +26,7 @@ class PagedAttention:
         except ImportError as exc:
             raise CapabilityError("the paged backend requires flashinfer") from exc
         self._store = store
+        self._silu_and_mul: Any = flashinfer.silu_and_mul
         self._slots: Tensor | None = None
         workspace = torch.empty(WORKSPACE_BYTES, dtype=torch.uint8, device=store.device)
         self._kernel: Any = flashinfer.BatchPrefillWithPagedKVCacheWrapper(workspace, kv_layout="NHD")
@@ -47,6 +48,10 @@ class PagedAttention:
             q_data_type=self._store.dtype,
             kv_data_type=self._store.dtype,
         )
+
+    def gate(self, gate_up: Tensor) -> Tensor:
+        output: Tensor = self._silu_and_mul(gate_up)
+        return output
 
     def attend(self, layer: int, query: Tensor, key: Tensor, value: Tensor) -> Tensor:
         store = self._store
